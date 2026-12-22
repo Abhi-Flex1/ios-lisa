@@ -1,0 +1,232 @@
+/dts-v1/;
+
+// Xiaomi 11 Lite 5G NE (lisa). Sources: LineageOS android_kernel_xiaomi_sm8350
+// (lisa-sm7325.dtsi, lisa-pinctrl.dtsi, lisa-audio-overlay.dtsi,
+// camera/lisa-sm7325-camera-sensor.dtsi, display/dsi-panel-k9d-*.dtsi),
+// Mu-Silicium Platforms/Xiaomi/lisaPkg/Library/MemoryMapLib/MemoryMapLib.c,
+// and live adb/fastboot dumps of this unit (product: lisa, 1080x2400 60/90Hz,
+// goodix_ts, fpc1020 side FP, S5KGW3/S5K3T2/IMX355/S5K5E9 cameras).
+/ {
+	name = "lisa";
+	description = "Xiaomi 11 Lite 5G NE";
+	soc = "sm7325";
+
+	// Full lisa hardware feature set (speaker-tfa9873 and haptic-aw8624 added cleanly).
+	features = "cpufreq-epss", "ddr-rpmh", "battery-uefi", "buttons-pmic", "adsp",
+	           "touch-goodix", "speaker-tfa9873", "haptic-aw8624", "torch-pm8350c",
+	           "camera-sm7325", "wifi-wcn6750", "mic-wcd938x", "modem-sm7325",
+	           "bluetooth-wcn6750", "gpu-a660", "display-scan";
+
+	// Command-mode DSC AMOLED panel (k9d 36-02-0a or 42-0d-0b, 1080x2400, 60/90 Hz).
+	// Brightness uses MIPI DCS 0x51, 2 bytes MSB-first (qcom,mdss-dsi-bl-inverted-dbv).
+	backlight {
+		type = "dcs";
+		panel-mode = "command";
+		min = <8>;
+		max = <2047>;                   // HBM above 2047 (mi,hbm-bl-max-level = 2047)
+		restore = <307>;
+		bytes = <2>;
+		byte-order = "msb-first";
+	};
+
+	thermal {
+		floor-mhz = <1000 1100 1100>;
+	};
+
+	// PMK8350 PON (slave 0, 0x1300): power + vol-down; PM7325 GPIO6 (slave 1, 0x8d00): vol-up.
+	buttons {
+		pon = <0x013>;
+		pon-name = "the PMK8350's power-on block";
+		volume-up = <0x18d>;
+		volume-up-name = "GPIO6 of the PM7325";
+	};
+
+	// WCN6750 Wi-Fi (yupik.dtsi: wlan@9ae00000, size 0x1900000, pins 84/85/86).
+	wifi {
+		radio-model = <0>;
+		dsp-memory = <0x9ae00000>;
+		dsp-memory-size = <0x01900000>;
+		pins = <84 85 86>;
+		supplies = "smpb7", "smpb1", "smpb8";
+		board-data = "bd_k9dgl.elf";
+		regdb = "regdb_xiaomi.bin";
+	};
+
+	// Persistent /private/var APFS inside the 56 GiB "win" partition (LBA 15869184..30617343, 4 KiB blocks).
+	// Uncompressed system27-full-metal-sapd.apfs uses ~16.1 GiB (4,209,202 blocks); write-first = 4718592 (18 GiB)
+	// leaves ~38.2 GiB for persistent read-write /private/var (Arcturus shaders, lsd cache, Apple ID, apps).
+	storage {
+		type-guid = "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7";
+		unique-guid = "00000000-0000-0000-0000-000000000001";
+		first-lba = <15869184>;
+		last-lba = <30617343>;
+		write-first = <4718592>;
+	};
+
+	// Goodix GT9897T (xiaomi,k9-spi) on qupv3_se13_spi (0xa94000, GPIO 52..55),
+	// IRQ GPIO 81, RST GPIO 105, IOVDD L2C, AVDD L7C.
+	touch {
+		serial-engine = <0x00a94000>;
+		clocks = <0x18004 0x18008 0x185fc>;
+		vote-register = <0x52008>;
+		votes = <18 19 20 21 27>;
+		bus-pins = <52 53 54 55>;
+		interrupt = <81>;
+		reset = <105>;
+		io-supply = "ldoc2";
+		analog-supply = "ldoc7";
+		coordinates = <1080 2400>;
+	};
+
+	// PM8350C flash LED (slave 2, flash_led@ee00, temp-alarm@a00).
+	torch {
+		flash = <0x2ee>;
+		alarm = <0x20a>;
+	};
+
+	// Two NXP TFA9873N1B smart amplifiers on qupv3_se3_i2c (GPIO 12/13, 0x34/0x35).
+	speaker {
+		sda = <12>;
+		scl = <13>;
+		addresses = <0x34 0x35>;
+		interrupts = <102 24>;
+		resets = <2 6>;
+		switch-pin = <101>;
+		sound-pins = <97 100 98 99>;
+		sound-function = <1>;
+	};
+
+	// Awinic AW8624 linear vibrator on qupv3_se4_i2c (GPIO 16/17, 0x5a, RST 35, IRQ 18).
+	haptic {
+		sda = <16>;
+		scl = <17>;
+		reset = <35>;
+		interrupt = <18>;
+		f0-calibration = <0x00>;
+	};
+
+	// Cameras on lisa (lisa-sm7325-camera-sensor.dtsi, all D-PHY, PM8008i on GPIO 4/5).
+	camera {
+		pmic-pins = <4 5>;
+		pmic-reset = <0x28a>;           // PM8350C GPIO 3
+		test-sensor = "macro";
+		darwin-sensor = "wide";
+		darwin-front = "front";
+
+		sensor@0 {
+			name = "macro";
+			chip = "S5K5E9";
+			cci = <1 0>;
+			pins = <73 74>;
+			reset = <77>;
+			mclk = <2>;
+			mclk-pin = <66>;
+			csiphy = <2>;
+			vana = "ldo4 2800mV";
+			vdig = "ldo2 1200mV";
+			vio = "ldo5 1800mV";
+		};
+
+		sensor@1 {
+			name = "wide";
+			chip = "S5KGW3";
+			cci = <0 1>;
+			pins = <71 72>;
+			reset = <21>;
+			mclk = <1>;
+			mclk-pin = <65>;
+			csiphy = <1>;
+			vana = "ldo6 2800mV";
+			vdig = "ldo1 1056mV";
+			vio = "ldo5 1800mV";
+		};
+
+		sensor@2 {
+			name = "front";
+			chip = "S5K3T2";
+			cci = <0 0>;
+			pins = <69 70>;
+			reset = <20>;
+			mclk = <0>;
+			mclk-pin = <64>;
+			csiphy = <0>;
+			vana = "gpio106 2800mV 135us";
+			vdig = "gpio108 1050mV 135us";
+			vio = "ldo5 1800mV";
+			upside-down;
+		};
+
+		sensor@3 {
+			name = "ultra-wide";
+			chip = "IMX355";
+			cci = <1 1>;
+			pins = <75 76>;
+			reset = <78>;
+			mclk = <3>;
+			mclk-pin = <67>;
+			csiphy = <3>;
+			vana = "ldo7 2704mV";
+			vdig = "ldo2 1200mV";
+			vio = "ldo5 1800mV";
+		};
+	};
+
+	// ADSP (adsp@86700000, 64 MiB).
+	adsp {
+		firmware = "fw";
+		memory = <0x86700000>;
+		memory-size = <0x04000000>;
+	};
+
+	// WCD938x microphones codec reset (lisa-audio-overlay.dtsi).
+	mic {
+		codec-reset = <83>;
+	};
+
+	// Adreno 642L GPU (identical SM7325 silicon).
+	gpu {
+		model = "Adreno 642L";
+		alt-model = "Adreno 643";
+		alt-bins = <0xac 0xbe>;
+		chip-id = <0x06030500>;
+		firmware = "fw";
+		gmem-kb = <512>;
+		primitive-fifo = <0x00200000>;
+		hang-cycles = <0x1fffff>;
+		speed-fuse = <0x1e9>;
+		gaming-fuse = <0x1f5>;
+		highest-bank-bit = <14>;
+		gcc-debug-gpucc = <0x146>;
+		speeds-khz = <315000 450000 550000>;
+		speed-levels = <64 128 192>;
+		default-speed = <3>;
+	};
+
+	// WCN6750 Bluetooth on qupv3_se7_4uart (0x99c000, GPIO 28..31, BT_EN 85, SW_CTRL 86).
+	bt-wcn6750 {
+		serial-engine = <0x0099c000>;
+		wrapper = <0x009c0000>;
+	};
+
+	// Mu-Silicium lisaPkg Display Reserved: 0xE1000000, size 0x02400000 (36 MiB).
+	screen {
+		statusbar-leading-shift = <28>;
+		flip-region = <0x2400000>;
+	};
+
+	loader {
+		fb-base = <0xE1000000>;
+		log-other-cpu;
+		uefi-charger;
+	};
+
+	boot {
+		fastboot-product = "lisa";
+		cpus = <8>;
+		bootargs = "bootcpu=7", "cpufreq=1", "ddr=2", "buttons=1", "battery=1",
+		           "gpu=1", "metal=1", "metal_procs=iconservicesagent,SpringBoard,backboardd",
+		           "backlight=2", "fb_hz=90", "adsp=1", "sensors=1", "bt=2", "wifi=0",
+		           "ufs_native=1", "speaker_probe=0", "sound=0", "cam=0",
+		           "cam_stream_test=0", "launchd_unsecure_cache=1", "loader_return_after=0";
+	};
+};

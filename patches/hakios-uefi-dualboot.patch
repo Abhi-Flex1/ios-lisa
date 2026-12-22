@@ -1,0 +1,423 @@
+diff --git a/u-boot/files/cmd/hakios.c b/u-boot/files/cmd/hakios.c
+index e02ec4a..a7cc799 100644
+--- a/u-boot/files/cmd/hakios.c
++++ b/u-boot/files/cmd/hakios.c
+@@ -156,36 +156,41 @@ static int take_env(const void *data, ulong size)
+ 
+ static int take_container(const u8 *data, ulong size)
+ {
+-	const struct hkub_header *h = (const void *)data;
+-	const struct hkub_entry *e = (const void *)(data + sizeof(*h));
++	struct hkub_header h;
+ 	int ret = 0;
+ 
+-	if (h->version != HKUB_VERSION || h->count > 16 ||
+-	    h->header_size < sizeof(*h) + h->count * sizeof(*e) || h->header_size > size) {
+-		printf("[oosexgang] hakios: HKUB container version %u that this U-Boot does not read\n", h->version);
++	if (size < sizeof(h))
++		return -EINVAL;
++	memcpy(&h, data, sizeof(h));
++	if (h.version != HKUB_VERSION || h.count > 16 ||
++	    h.header_size < sizeof(h) + h.count * sizeof(struct hkub_entry) || h.header_size > size) {
++		printf("[oosexgang] hakios: HKUB container version %u that this U-Boot does not read\n", h.version);
+ 		return -EINVAL;
+ 	}
+-	for (u32 i = 0; i < h->count && !ret; i++, e++) {
+-		char name[sizeof(e->name) + 1];
+-		const u8 *p = data + e->offset;
++	for (u32 i = 0; i < h.count && !ret; i++) {
++		struct hkub_entry e;
++		char name[sizeof(e.name) + 1];
++		const u8 *p;
+ 
+-		memcpy(name, e->name, sizeof(e->name));
+-		name[sizeof(e->name)] = 0;
+-		if (e->offset > size || e->size > size - e->offset) {
++		memcpy(&e, data + sizeof(h) + i * sizeof(e), sizeof(e));
++		p = data + e.offset;
++		memcpy(name, e.name, sizeof(e.name));
++		name[sizeof(e.name)] = 0;
++		if (e.offset > size || e.size > size - e.offset) {
+ 			printf("[oosexgang] hakios: %s runs past the end of the container\n", name);
+ 			return -EINVAL;
+ 		}
+ 		/* the previous bootloader's ramdisk sits in memory U-Boot may have used since: a damaged entry is never started */
+-		if (crc32(0, p, e->size) != e->crc32) {
+-			printf("[oosexgang] hakios: %s is damaged (crc32 %08x, should be %08x)\n", name, crc32(0, p, e->size), e->crc32);
++		if (crc32(0, p, e.size) != e.crc32) {
++			printf("[oosexgang] hakios: %s is damaged (crc32 %08x, should be %08x)\n", name, crc32(0, p, e.size), e.crc32);
+ 			return -EIO;
+ 		}
+ 		if (!strcmp(name, "loader"))
+-			ret = take_loader(p, e->size);
++			ret = take_loader(p, e.size);
+ 		else if (!strcmp(name, "payload"))
+-			ret = take_payload(p, e->size);
++			ret = take_payload(p, e.size);
+ 		else if (!strcmp(name, "env"))
+-			ret = take_env(p, e->size);
++			ret = take_env(p, e.size);
+ 		else
+ 			printf("[oosexgang] hakios: %s skipped\n", name);
+ 	}
+@@ -243,13 +248,36 @@ static int do_hakios_load(struct cmd_tbl *cmdtp, int flag, int argc, char *const
+ 	if (size < 4)
+ 		return CMD_RET_FAILURE;
+ 	data = map_sysmem(addr, size);
+-	magic = *(const u32 *)data;
++	memcpy(&magic, data, sizeof(magic));
+ 	if (magic == HKUB_MAGIC)
+ 		return take_container(data, size) ? CMD_RET_FAILURE : CMD_RET_SUCCESS;
+ 	if (magic == XNUP_MAGIC)
+ 		return take_payload(data, size) ? CMD_RET_FAILURE : CMD_RET_SUCCESS;
+ 	if (!memcmp(data, "MZ", 2))
+ 		return take_loader(data, size) ? CMD_RET_FAILURE : CMD_RET_SUCCESS;
++	/* Android boot v3 concatenates vendor_boot ramdisk before boot ramdisk: locate HKUB inside the initrd. */
++	if (argc == 1 && size > sizeof(struct hkub_header)) {
++		const u8 *cur = data, *end = (const u8 *)data + size - sizeof(struct hkub_header);
++
++		while (cur < end) {
++			const u8 *hit = memchr(cur, 'H', end - cur);
++			struct hkub_header hh;
++
++			if (!hit || hit > end)
++				break;
++			memcpy(&hh, hit, sizeof(hh));
++			if (hh.magic == HKUB_MAGIC && hh.version == HKUB_VERSION &&
++			    hh.count >= 1 && hh.count <= 16 &&
++			    hh.header_size == sizeof(hh) + hh.count * sizeof(struct hkub_entry)) {
++				ulong rem = (const u8 *)data + size - hit;
++
++				printf("[oosexgang] hakios: found HKUB container at initrd+%#lx (%lu bytes)\n",
++				       (ulong)(hit - (const u8 *)data), rem);
++				return take_container(hit, rem) ? CMD_RET_FAILURE : CMD_RET_SUCCESS;
++			}
++			cur = hit + 1;
++		}
++	}
+ 	printf("[oosexgang] hakios: nothing known at %#lx (%08x): an HKUB container, an XNUP payload or loader.efi\n", addr, magic);
+ 	return CMD_RET_FAILURE;
+ }
+@@ -291,11 +319,30 @@ static int do_hakios_sum(struct cmd_tbl *cmdtp, int flag, int argc, char *const
+ 	return hakios_sum(argc, argv) ? CMD_RET_FAILURE : CMD_RET_SUCCESS;
+ }
+ 
++static int do_hakios_android(struct cmd_tbl *cmdtp, int flag, int argc, char *const argv[])
++{
++	return hakios_android(argc, argv) ? CMD_RET_FAILURE : CMD_RET_SUCCESS;
++}
++
++static int do_hakios_clear(struct cmd_tbl *cmdtp, int flag, int argc, char *const argv[])
++{
++	u32 *head = map_sysmem(PAYLOAD_BASE, 8);
++
++	head[0] = 0;
++	head[1] = 0;
++	flush_dcache_range(PAYLOAD_BASE, PAYLOAD_BASE + ARCH_DMA_MINALIGN);
++	payload_size = 0;
++	printf("[oosexgang] hakios: cleared payload at %#lx\n", PAYLOAD_BASE);
++	return CMD_RET_SUCCESS;
++}
++
+ static struct cmd_tbl cmd_hakios_sub[] = {
+ 	U_BOOT_CMD_MKENT(load, 3, 0, do_hakios_load, "", ""),
+ 	U_BOOT_CMD_MKENT(boot, 1, 0, do_hakios_boot, "", ""),
+ 	U_BOOT_CMD_MKENT(info, 1, 0, do_hakios_info, "", ""),
+ 	U_BOOT_CMD_MKENT(sum, 4, 0, do_hakios_sum, "", ""),
++	U_BOOT_CMD_MKENT(android, 3, 0, do_hakios_android, "", ""),
++	U_BOOT_CMD_MKENT(clear, 1, 0, do_hakios_clear, "", ""),
+ };
+ 
+ static int do_hakios(struct cmd_tbl *cmdtp, int flag, int argc, char *const argv[])
+diff --git a/u-boot/files/cmd/hakios.h b/u-boot/files/cmd/hakios.h
+index 72c9f53..386cf9f 100644
+--- a/u-boot/files/cmd/hakios.h
++++ b/u-boot/files/cmd/hakios.h
+@@ -5,4 +5,7 @@
+ /* hakios sum PART [BLOCK COUNT]: SHA-256 of a partition's blocks; returns 0 or a negative errno. */
+ int hakios_sum(int argc, char *const argv[]);
+ 
++/* hakios android BOOT_PART VBOOT_PART: chainload an Android v3/v4 boot + vendor_boot pair using ABL's FDT. */
++int hakios_android(int argc, char *const argv[]);
++
+ #endif
+diff --git a/u-boot/files/cmd/hakios_sum.c b/u-boot/files/cmd/hakios_sum.c
+index 3afbd9e..9ae7ba9 100644
+--- a/u-boot/files/cmd/hakios_sum.c
++++ b/u-boot/files/cmd/hakios_sum.c
+@@ -1,14 +1,22 @@
+ // SPDX-License-Identifier: GPL-2.0+
+ /* Generic block-device checksum command used for board bring-up. */
+ 
++#include <android_image.h>
+ #include <blk.h>
+ #include <command.h>
+ #include <dm.h>
++#include <env.h>
++#include <fdtdec.h>
++#include <image.h>
++#include <init.h>
++#include <lmb.h>
+ #include <malloc.h>
++#include <mapmem.h>
+ #include <memalign.h>
+ #include <part.h>
+ #include <u-boot/sha256.h>
+ #include <linux/errno.h>
++#include <linux/libfdt.h>
+ #include <linux/sizes.h>
+ #include <linux/string.h>
+ #include <time.h>
+@@ -79,3 +87,198 @@ int hakios_sum(int argc, char *const argv[])
+ 	printf(" (%lu MiB in %lu ms)\n", (ulong)((u64)count * info.blksz >> 20), ms);
+ 	return 0;
+ }
++
++static struct blk_desc *find_part_blk(const char *name, struct disk_partition *info)
++{
++	struct udevice *dev;
++
++	uclass_foreach_dev_probe(UCLASS_BLK, dev) {
++		struct blk_desc *d = dev_get_uclass_plat(dev);
++
++		part_init(d);
++		if (part_get_info_by_name(d, name, info) >= 0)
++			return d;
++	}
++	return NULL;
++}
++
++static int read_part_at(struct blk_desc *desc, const struct disk_partition *info,
++			u64 byte_off, ulong dst_addr, u64 nbytes)
++{
++	lbaint_t start_blk = info->start + (byte_off / info->blksz);
++	lbaint_t blocks = DIV_ROUND_UP(nbytes, info->blksz);
++	void *dst = map_sysmem(dst_addr, blocks * info->blksz);
++
++	if ((byte_off % info->blksz) != 0) {
++		printf("hakios android: unaligned offset %#llx on %s\n",
++		       byte_off, (const char *)info->name);
++		return -EINVAL;
++	}
++	if ((byte_off / info->blksz) + blocks > info->size) {
++		printf("hakios android: %s too small (%lu blocks)\n",
++		       (const char *)info->name, (ulong)info->size);
++		return -EINVAL;
++	}
++	if (blk_dread(desc, start_blk, blocks, dst) != blocks) {
++		printf("hakios android: failed reading %lu blocks from %s\n",
++		       (ulong)blocks, (const char *)info->name);
++		return -EIO;
++	}
++	return 0;
++}
++
++/*
++ * hakios android BOOT_PART VBOOT_PART:
++ *   Reads the uncompressed ARM64 Linux Image from BOOT_PART (Android boot v3/v4),
++ *   concatenates vendor_ramdisk (VBOOT_PART) + boot_ramdisk (BOOT_PART), preserves
++ *   ABL's DTBO-applied FDT + /chosen/bootargs, and boots cleanly via `booti`.
++ */
++int hakios_android(int argc, char *const argv[])
++{
++	phys_addr_t kernel_addr = 0, initrd_addr = 0, fdt_addr = 0;
++	struct disk_partition binfo, vinfo;
++	struct blk_desc *bdesc, *vdesc;
++	struct andr_boot_img_hdr_v3 *bhdr;
++	struct andr_vnd_boot_img_hdr *vhdr;
++	const void *prev_fdt;
++	void *hdr_buf;
++	u64 ksz, br_sz, vr_sz, vpage, vr_off, br_off, rd_alloc, rd_total;
++	int chosen;
++	ulong fdt_sz;
++	char cmd[128];
++
++	if (argc != 3) {
++		printf("usage: hakios android <boot_part> <vendor_boot_part>\n");
++		return -EINVAL;
++	}
++
++	/* 1. Copy ABL's DTBO-applied FDT into a safe LMB-allocated buffer FIRST. */
++	prev_fdt = (const void *)get_prev_bl_fdt_addr();
++	if (!prev_fdt || fdt_check_header(prev_fdt)) {
++		printf("hakios android: no valid ABL FDT\n");
++		return -ENOENT;
++	}
++	fdt_sz = ALIGN(fdt_totalsize(prev_fdt) + 0x20000, SZ_64K);
++	if (lmb_alloc_mem(LMB_MEM_ALLOC_ANY, SZ_64K, &fdt_addr, fdt_sz, LMB_NONE)) {
++		printf("hakios android: lmb_alloc failed for FDT (%lu bytes)\n", fdt_sz);
++		return -ENOMEM;
++	}
++	if (fdt_open_into(prev_fdt, map_sysmem(fdt_addr, fdt_sz), fdt_sz)) {
++		printf("hakios android: failed to copy ABL FDT\n");
++		return -ENOMEM;
++	}
++	chosen = fdt_path_offset(prev_fdt, "/chosen");
++	if (chosen >= 0) {
++		const char *ba = fdt_getprop(prev_fdt, chosen, "bootargs", NULL);
++
++		if (ba && *ba) {
++			if (!strstr(ba, "androidboot.force_normal_boot=1")) {
++				size_t len = strlen(ba) + 40;
++				char *nb = malloc(len);
++
++				if (nb) {
++					snprintf(nb, len, "%s androidboot.force_normal_boot=1", ba);
++					env_set("bootargs", nb);
++					free(nb);
++				} else {
++					env_set("bootargs", ba);
++				}
++			} else {
++				env_set("bootargs", ba);
++			}
++		}
++	}
++
++	/* 2. Locate boot + vendor_boot partitions and parse their v3/v4 headers. */
++	bdesc = find_part_blk(argv[1], &binfo);
++	if (!bdesc) {
++		printf("hakios android: partition %s not found\n", argv[1]);
++		return -ENODEV;
++	}
++	vdesc = find_part_blk(argv[2], &vinfo);
++	if (!vdesc) {
++		printf("hakios android: partition %s not found\n", argv[2]);
++		return -ENODEV;
++	}
++
++	hdr_buf = memalign(ARCH_DMA_MINALIGN, 4096);
++	if (!hdr_buf)
++		return -ENOMEM;
++
++	if (blk_dread(bdesc, binfo.start, DIV_ROUND_UP(4096, binfo.blksz), hdr_buf) !=
++	    DIV_ROUND_UP(4096, binfo.blksz)) {
++		free(hdr_buf);
++		printf("hakios android: failed reading %s header\n", argv[1]);
++		return -EIO;
++	}
++	bhdr = hdr_buf;
++	if (memcmp(bhdr->magic, ANDR_BOOT_MAGIC, ANDR_BOOT_MAGIC_SIZE) ||
++	    (bhdr->header_version != 3 && bhdr->header_version != 4)) {
++		printf("hakios android: %s is not Android boot v3/v4 (ver=%u)\n",
++		       argv[1], bhdr->header_version);
++		free(hdr_buf);
++		return -EINVAL;
++	}
++	ksz = bhdr->kernel_size;
++	br_sz = bhdr->ramdisk_size;
++	br_off = 4096ULL + ALIGN(ksz, 4096ULL);
++
++	if (blk_dread(vdesc, vinfo.start, DIV_ROUND_UP(4096, vinfo.blksz), hdr_buf) !=
++	    DIV_ROUND_UP(4096, vinfo.blksz)) {
++		free(hdr_buf);
++		printf("hakios android: failed reading %s header\n", argv[2]);
++		return -EIO;
++	}
++	vhdr = hdr_buf;
++	if (memcmp(vhdr->magic, VENDOR_BOOT_MAGIC, ANDR_VENDOR_BOOT_MAGIC_SIZE) ||
++	    (vhdr->header_version != 3 && vhdr->header_version != 4)) {
++		printf("hakios android: %s is not vendor_boot v3/v4 (ver=%u)\n",
++		       argv[2], vhdr->header_version);
++		free(hdr_buf);
++		return -EINVAL;
++	}
++	vpage = vhdr->page_size ? vhdr->page_size : 4096ULL;
++	vr_off = ALIGN((u64)vhdr->header_size, vpage);
++	vr_sz = vhdr->vendor_ramdisk_size;
++	free(hdr_buf);
++
++	/* 3. Allocate LMB regions: 2 MiB-aligned kernel + combined initrd. */
++	if (lmb_alloc_mem(LMB_MEM_ALLOC_ANY, SZ_2M, &kernel_addr,
++			  ALIGN(ksz + SZ_16M, SZ_2M), LMB_NONE)) {
++		printf("hakios android: lmb_alloc failed for kernel (%llu bytes)\n", ksz);
++		return -ENOMEM;
++	}
++	rd_alloc = ALIGN(vr_sz, 4096ULL) + ALIGN(br_sz, 4096ULL);
++	rd_total = vr_sz + br_sz;
++	if (lmb_alloc_mem(LMB_MEM_ALLOC_ANY, SZ_64K, &initrd_addr,
++			  ALIGN(rd_alloc, SZ_64K), LMB_NONE)) {
++		printf("hakios android: lmb_alloc failed for initrd (%llu bytes)\n", rd_alloc);
++		return -ENOMEM;
++	}
++
++	printf("Booting Android (booti): kernel@%#llx (%llu MiB) initrd@%#llx (%llu MiB) fdt@%#llx\n",
++	       (unsigned long long)kernel_addr, ksz >> 20,
++	       (unsigned long long)initrd_addr, rd_total >> 20,
++	       (unsigned long long)fdt_addr);
++
++	if (read_part_at(bdesc, &binfo, 4096ULL, (ulong)kernel_addr, ksz))
++		return -EIO;
++	if (read_part_at(vdesc, &vinfo, vr_off, (ulong)initrd_addr, vr_sz))
++		return -EIO;
++	if (br_sz) {
++		ulong tmp_br = (ulong)initrd_addr + ALIGN(vr_sz, 4096ULL);
++
++		if (read_part_at(bdesc, &binfo, br_off, tmp_br, br_sz))
++			return -EIO;
++		if (tmp_br != (ulong)initrd_addr + vr_sz)
++			memmove(map_sysmem((ulong)initrd_addr + vr_sz, br_sz),
++				map_sysmem(tmp_br, br_sz), br_sz);
++	}
++
++	snprintf(cmd, sizeof(cmd), "booti %llx %llx:%llx %llx",
++		 (unsigned long long)kernel_addr,
++		 (unsigned long long)initrd_addr,
++		 (unsigned long long)rd_total,
++		 (unsigned long long)fdt_addr);
++	return run_command(cmd, 0) ? -EIO : 0;
++}
+diff --git a/u-boot/pack.py b/u-boot/pack.py
+index b08fd5c..b7f8a51 100755
+--- a/u-boot/pack.py
++++ b/u-boot/pack.py
+@@ -57,11 +57,31 @@ def boot_image(kernel, ramdisk):
+     return pad(header) + pad(kernel) + pad(ramdisk)
+ 
+ 
++def boot_image_v3(kernel, ramdisk, os_version=0):
++    """Make Android boot-image header v3 so ABL supplies vendor_boot DTB + dtbo overlays + bootargs."""
++    page = 4096
++    hdr = struct.pack(
++        "<8sIIII16xI1536s",
++        b"ANDROID!",
++        len(kernel),
++        len(ramdisk),
++        os_version,
++        1580,
++        3,
++        b"",
++    )
++    def pad(data):
++        return data + b"\0" * (-len(data) % page)
++    return pad(hdr) + pad(kernel) + pad(ramdisk)
++
++
+ def main():
+     p = argparse.ArgumentParser(description=__doc__)
+     p.add_argument("--u-boot", type=Path, required=True)
+     p.add_argument("--loader", type=Path, required=True)
+-    p.add_argument("--dtb", type=Path, required=True)
++    p.add_argument("--dtb", type=Path, help="DTB to append (v1 boot image); omit with --v3")
++    p.add_argument("--v3", action="store_true", help="pack Android boot image header v3 (no appended DTB)")
++    p.add_argument("--os-version", type=lambda x: int(x, 0), default=0, help="Android boot header os_version (e.g. 0x220001ac)")
+     p.add_argument("--env", type=Path, help="optional board environment file")
+     p.add_argument("--payload", type=Path, help="optional XNUP payload")
+     p.add_argument("--hkub-output", type=Path, help="also write the standalone HKUB container for SD-card boot")
+@@ -94,8 +114,14 @@ def main():
+         a.hkub_output.parent.mkdir(parents=True, exist_ok=True)
+         a.hkub_output.write_bytes(ramdisk)
+         print(f"{a.hkub_output}: {len(ramdisk)} bytes; standalone HKUB container")
+-    kernel = gzip.compress(ub, compresslevel=6, mtime=0) + a.dtb.read_bytes()
+-    image = boot_image(kernel, ramdisk)
++    if a.v3:
++        kernel = gzip.compress(ub, compresslevel=6, mtime=0)
++        image = boot_image_v3(kernel, ramdisk, os_version=a.os_version)
++    else:
++        if not a.dtb:
++            p.error("--dtb is required unless --v3 is set")
++        kernel = gzip.compress(ub, compresslevel=6, mtime=0) + a.dtb.read_bytes()
++        image = boot_image(kernel, ramdisk)
+     a.output.parent.mkdir(parents=True, exist_ok=True)
+     a.output.write_bytes(image)
+     print(f"{a.output}: {len(image)} bytes; U-Boot {len(ub)}, loader {len(loader)}, "

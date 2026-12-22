@@ -1,0 +1,2028 @@
+diff --git a/components/apple-id/src/inject_mad.c b/components/apple-id/src/inject_mad.c
+index 90a72a6..9a36e14 100644
+--- a/components/apple-id/src/inject_mad.c
++++ b/components/apple-id/src/inject_mad.c
+@@ -57,7 +57,8 @@ forced_answer(CFStringRef key)
+ {
+ 	char name[64] = "";
+ 
+-	if (key == NULL || !CFStringGetCString(key, name, sizeof(name), kCFStringEncodingUTF8)) {
++	if (key == NULL || CFGetTypeID(key) != CFStringGetTypeID() ||
++	    !CFStringGetCString(key, name, sizeof(name), kCFStringEncodingUTF8)) {
+ 		return -2147483647 - 1;
+ 	}
+ 	if (strcmp(name, "CertificateProductionStatus") == 0) {
+diff --git a/components/apple-id/src/inject_store.c b/components/apple-id/src/inject_store.c
+index 09e9edc..c358b49 100644
+--- a/components/apple-id/src/inject_store.c
++++ b/components/apple-id/src/inject_store.c
+@@ -7862,12 +7862,17 @@ new_afterUpdating(id self, SEL cmd, void *storefront)
+  * is the finished one.
+  */
+ static id (*old_accountForMediaType)(id, SEL, void *, BOOL);
++static _Thread_local int in_accountForMediaType;
+ static id
+ new_accountForMediaType(id self, SEL cmd, void *media_type, BOOL update_storefront)
+ {
+ 	Class promise_class = objc_getClass("AMSPromise");
+ 	id account, promise;
+ 
++	if (in_accountForMediaType > 0) {
++		return old_accountForMediaType != NULL ? old_accountForMediaType(self, cmd, media_type, update_storefront) : NULL;
++	}
++	in_accountForMediaType++;
+ 	(void)cmd, (void)media_type, (void)update_storefront;
+ 	entered[COUNT_afterUpdating]++;
+ 	/*
+@@ -7912,6 +7917,7 @@ new_accountForMediaType(id self, SEL cmd, void *media_type, BOOL update_storefro
+ 					    "AMS itself, not by us\n");
+ 				}
+ 				returned[COUNT_afterUpdating]++;
++				in_accountForMediaType--;
+ 				return theirs;
+ 			}
+ 			if (!said) {
+@@ -7938,6 +7944,7 @@ new_accountForMediaType(id self, SEL cmd, void *media_type, BOOL update_storefro
+ 	say("hakios: store: _ams_localiTunesAccountForAccountMediaType:updateStorefront: answered at once with a "
+ 	    "finished promise, %s (promise %s)\n", account != NULL ? "the local account" : "nothing",
+ 	    promise != NULL ? "made" : "NOT MADE: no AMSPromise");
++	in_accountForMediaType--;
+ 	return promise;
+ }
+ 
+diff --git a/components/camera/tools/camsensor.py b/components/camera/tools/camsensor.py
+index f7f8901..df8c068 100755
+--- a/components/camera/tools/camsensor.py
++++ b/components/camera/tools/camsensor.py
+@@ -68,7 +68,9 @@ def main():
+         return struct.unpack('<%dI' % (len(v) // 4), v)
+ 
+     # the sensor driver's structure: slave address, address/data bytes of the id read, id address, id, mask, power sequences
+-    driver = struct.unpack_from('<20I', data, pool)
++    sdd_sid = next((s for s in order if syms[s][0] == 'sensorDriverData'), None)
++    sdd_off = pool + syms[sdd_sid][1] if sdd_sid is not None else pool
++    driver = struct.unpack_from('<20I', data, sdd_off)
+     slave, address_bytes, data_bytes, id_address, chip_id, id_mask = driver[7], driver[8], driver[9], driver[10], driver[11], \
+         driver[12]
+     power = {}
+diff --git a/darwin/tools/mkimage26.py b/darwin/tools/mkimage26.py
+index c8025ea..d5fc2e3 100644
+--- a/darwin/tools/mkimage26.py
++++ b/darwin/tools/mkimage26.py
+@@ -81,7 +81,17 @@ MIN_FILES = ['usr/lib/dyld', 'sbin/launchd', 'bin/ps', 'bin/df', 'usr/bin/uname'
+ # SequoiaTranslator (Translate), ContinuityCaptureShieldUI. Setup (the setup assistant, "Hello") is kept since Metal
+ # draws it: SpringBoard shows it with boot-arg setup=1 on a new data volume (userland/src/inject26.c).
+ PRUNED_APPS = ('Bridge', 'SOSBuddy', 'Diagnostics', 'DiagnosticsService', 'SequoiaTranslator',
+-               'ContinuityCaptureShieldUI')
++               'ContinuityCaptureShieldUI') + tuple(
++                   a for a in os.environ.get('PRUNE_APPS_EXTRA', '').split(',') if a)
++# --prune (the 6 GB RAM image, Documentation/ram-budget.md scenario D): the user applications that are not
++# needed for the Home Screen, the core apps or the driver tests. They stay in the full image.
++PRUNED_APPS += ('iCloud+', 'SharingViewService', 'HDSViewService', 'Games', 'News', 'AppleTV',
++                'MusicRecognition', 'ClarityCamera', 'ClarityPhotos', 'SupportFlow',
++                'CustomerEngagementUIService', 'FTMInternal', 'ShazamEventsApp', 'AdaptiveMusicApp',
++                'Climate', 'CompanionSetup', 'CompanionViewService', 'EventViewService',
++                'RemoteiCloudQuotaUI', 'Enhanced Logging', 'CheckerBoard', 'WritingToolsUIService',
++                'FaceTime', 'HomeUIService', 'HomeControlService', 'PreviewShell', 'Sidecar',
++                'AppleVisionProApp')
+ # What cannot work on this phone and is big (Darwin 27's image is 4.59 GB with the rules above, over the
+ # 4 GiB - 1 that fastboot can send in one download): the RAW camera's neural networks, Metal portrait
+ # filters, the A13 camera ISP's firmware, DriverKit
+@@ -92,11 +102,51 @@ PRUNED_PATHS = ('System/Library/CoreServices/RawCamera.bundle/RawSFD/',
+                 'System/Library/CoreServices/RawCameraSupport.bundle/PlugIns.assets',
+                 'System/Library/Isp/', 'System/Library/DriverExtensions/',
+                 'System/Library/Messages/iMessageBalloons/ASMessagesProvider.bundle/')
++# --prune: resources for hardware, services and applications the 6 GB image does not use (Health is already
++# pruned above; Pearl is Face ID, this phone has none; the poster and store extension pages need servers or
++# web content; the weather VFX, Wallet VFX particles, alarm wake-up tones and Bluetooth pairing movies are
++# animations nothing at the Home Screen or the driver tests loads).
++PRUNED_PATHS += ('System/Library/Health/',
++                 'System/Library/Pearl/',
++                 'System/Library/SubFrameworks/ARKitCore.framework/',
++                 'System/Library/ExtensionKit/Extensions/MercuryPosterExtension.appex/',
++                 'System/Library/ExtensionKit/Extensions/ProductPageExtension.appex/',
++                 'System/Library/ExtensionKit/Extensions/SubscribePageExtension.appex/',
++                 'System/Library/ExtensionKit/Extensions/MusicEngagementExtension.appex/',
++                 'System/Library/ExtensionKit/Extensions/DynamicBackgroundPosterExtension.appex/',
++                 'System/Library/ExtensionKit/Extensions/ChallengesMessageExtension.appex/',
++                 'System/Library/ExtensionKit/Extensions/PednetInferenceProviderTarget.appex/',
++                 'System/Library/PrivateFrameworks/WeatherUI.framework/VFX/',
++                 'System/Library/PrivateFrameworks/PassKitUI.framework/T2PVFX.vfx/',
++                 'System/Library/PrivateFrameworks/ToneLibrary.framework/AlarmWakeUpRingtones/')
+ PRUNED_METALLIB_DIRS = ('System/Library/CoreImage/PortraitFilters.cifilter/',)
+ PRUNED_FRAMEWORK_RESOURCES = ('System/Library/PrivateFrameworks/iWorkImport.framework/',
+                               'System/Library/PrivateFrameworks/IntelligenceFlowPlannerSupport.framework/',
+                               'System/Library/PrivateFrameworks/CameraEffectsKit.framework/')
++# --prune: framework resource trees (their code is in the dyld shared cache) for features not on this phone:
++# Memoji/Animoji (no Face ID), optical flow and computational video analysis, OCR and visual lookup and photo
++# analysis models, Apple Watch settings, Health and Fitness/App Store UI, Siri onboarding, Speech triggers,
++# vision and Find My/podcasts resources. The Info.plist stays.
++PRUNED_FRAMEWORK_RESOURCES += ('System/Library/PrivateFrameworks/AvatarKit.framework/',
++                               'System/Library/PrivateFrameworks/FRC.framework/',
++                               'System/Library/PrivateFrameworks/AppleCVA.framework/',
++                               'System/Library/PrivateFrameworks/TextRecognition.framework/',
++                               'System/Library/PrivateFrameworks/VisualLookUp.framework/',
++                               'System/Library/PrivateFrameworks/DigitalTouchShared.framework/',
++                               'System/Library/PrivateFrameworks/BridgePreferences.framework/',
++                               'System/Library/PrivateFrameworks/HealthEvaluationsUI.framework/',
++                               'System/Library/PrivateFrameworks/HealthReportUI.framework/',
++                               'System/Library/PrivateFrameworks/DeepVideoProcessingCore.framework/',
++                               'System/Library/PrivateFrameworks/SeymourUI.framework/',
++                               'System/Library/PrivateFrameworks/PodcastsFoundation.framework/',
++                               'System/Library/PrivateFrameworks/VoiceTriggerUI.framework/',
++                               'System/Library/PrivateFrameworks/SiriSetup.framework/',
++                               'System/Library/Frameworks/Vision.framework/')
+ EMOJI = 'System/Library/Fonts/CoreAddition/AppleColorEmoji-160px.ttc'
++CORE_EMOJI_FW = 'System/Library/PrivateFrameworks/CoreEmoji.framework/'
++CORE_EMOJI_KEEP_LANG = ('en/', 'en_AU/', 'en_GB/')
++DISPLAY_SETTINGS_FW = 'System/Library/PrivateFrameworks/Settings/DisplayAndBrightnessSettings.framework/'
++DISPLAY_SETTINGS_KEEP_CA = ('Modern-Standard~iphone', 'Classic-Standard~iphone')
+ # What select-system.py (16.5's rules: framework resources up to SMALL) leaves out and Darwin 27 cannot
+ # do without: linkd dies at its start without the App Intents schema database ("AppIntentSchemas/
+ # Database.swift:80: Fatal error: Failed to open database connection: databaseFileMissing"); and
+@@ -167,6 +217,21 @@ def pruned(rel):
+         return True
+     if rel.startswith(PRUNED_FRAMEWORK_RESOURCES) and not rel.endswith('/Info.plist'):
+         return True
++    if rel.startswith('System/Library/CoreServices/BluetoothUIService.app/') and rel.endswith('.mov'):
++        return True
++    if rel.startswith('System/Library/PrivateFrameworks/MessagesBlastDoorSupport.framework/') and \
++            rel.endswith('.codec') and not rel.endswith('/English.codec'):
++        return True
++    if rel.startswith('usr/share/morphun/') and rel.endswith('.sdict') and \
++            not rel.endswith('/mmappable_en.sdict'):
++        return True
++    if rel.startswith(CORE_EMOJI_FW + 'SearchModels/'):
++        return not rel[len(CORE_EMOJI_FW + 'SearchModels/'):].startswith(CORE_EMOJI_KEEP_LANG)
++    if rel.startswith(CORE_EMOJI_FW + 'StaticAssets/'):
++        return True
++    if rel.startswith(DISPLAY_SETTINGS_FW) and '.ca/' in rel:
++        variant = rel[len(DISPLAY_SETTINGS_FW):].split('.ca/', 1)[0]
++        return variant not in DISPLAY_SETTINGS_KEEP_CA
+     return rel.startswith('System/Library/Fonts/AppFonts/')
+ 
+ 
+@@ -507,7 +572,7 @@ def modem_firmware():
+     dst = os.path.join(WORK, 'fw')
+     shutil.copytree(image, os.path.join(dst, 'image'))
+     for name in sorted(os.listdir(image)):
+-        if name.startswith('modem.'):
++        if name.startswith(('modem.', 'adsp.')):
+             shutil.copy2(os.path.join(image, name), os.path.join(dst, name))
+     size = sum(os.path.getsize(os.path.join(d, f)) for d, _, fs in os.walk(dst) for f in fs)
+     print(f'mkimage26: the modem\'s firmware as /fw ({size / 1e6:.0f} MB)')
+diff --git a/darwin/userland/inject_shader_hud.m b/darwin/userland/inject_shader_hud.m
+index 55c9d8f..7a01db0 100644
+--- a/darwin/userland/inject_shader_hud.m
++++ b/darwin/userland/inject_shader_hud.m
+@@ -32,8 +32,19 @@ hud_disabled(void)
+ {
+ 	char args[1024] = "";
+ 	size_t size = sizeof(args) - 1;
+-	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "arcturus_hud=0") != NULL) {
+-		return YES;
++	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0) {
++		if (strstr(args, "arcturus_hud=0") != NULL) {
++			return YES;
++		}
++		if (strstr(args, "arcturus_hud=auto") != NULL) {
++			int fd = open(kWarmupGoPath, O_CREAT | O_WRONLY | O_TRUNC, 0666);
++			if (fd >= 0) {
++				write(fd, "go\n", 3);
++				close(fd);
++			}
++			hud_log("hakios: arcturus-hud: auto-started silently (arcturus_hud=auto)\n");
++			return YES;
++		}
+ 	}
+ 	if (access(kWarmupDonePath, F_OK) == 0) return YES;
+ 	return NO;
+diff --git a/darwin/userland/root26-darwin.sh b/darwin/userland/root26-darwin.sh
+index c0a917f..8783b82 100644
+--- a/darwin/userland/root26-darwin.sh
++++ b/darwin/userland/root26-darwin.sh
+@@ -157,14 +157,14 @@ cat > "$T/etc/hosts" <<'HOSTS'
+ 127.0.0.1	localhost
+ 255.255.255.255	broadcasthost
+ ::1		localhost
+-146.75.119.6	amp-api.apps.apple.com
+-146.75.119.6	amp-api-edge.apps.apple.com
+-146.75.119.6	amp-api-search-edge.apps.apple.com
+-17.253.39.131	is1-ssl.mzstatic.com
+-17.253.39.131	is2-ssl.mzstatic.com
+-17.253.39.133	is3-ssl.mzstatic.com
+-17.253.39.134	is4-ssl.mzstatic.com
+-17.253.39.131	is5-ssl.mzstatic.com
++146.75.55.6	amp-api.apps.apple.com
++146.75.55.6	amp-api-edge.apps.apple.com
++146.75.55.6	amp-api-search-edge.apps.apple.com
++17.253.105.138	is1-ssl.mzstatic.com
++17.253.105.138	is2-ssl.mzstatic.com
++17.253.105.144	is3-ssl.mzstatic.com
++17.253.105.132	is4-ssl.mzstatic.com
++17.253.105.132	is5-ssl.mzstatic.com
+ HOSTS
+ # (init reads it back and looks for "Darwin" at its start: one of its checks)
+ python3 -c "import plistlib, sys; m = plistlib.load(open(sys.argv[1], 'rb')); print('Darwin with iOS', m['ProductVersion'], m['ProductBuildVersion'], 'user space, HakiOS')" \
+@@ -183,7 +183,10 @@ board_dts="$IOS_REPO/arch/arm64/boot/dts/${BOARD:-none}/board.dts"
+ if [ -z "${VAR_BLOCKS:-}" ] && [ -f "$board_dts" ]; then
+ 	first=$(sed -n 's/.*first-lba = <\([0-9]*\)>.*/\1/p' "$board_dts")
+ 	last=$(sed -n 's/.*last-lba = <\([0-9]*\)>.*/\1/p' "$board_dts")
+-	[ -n "$first" ] && [ -n "$last" ] && VAR_BLOCKS=$((last - first + 1 - 3145728))
++	wfirst=$(sed -n 's/.*write-first = <\([0-9]*\)>.*/\1/p' "$board_dts")
++	vfirst=3145728
++	if [ -n "$wfirst" ] && [ "$wfirst" -gt "$vfirst" ]; then vfirst=$wfirst; fi
++	[ -n "$first" ] && [ -n "$last" ] && VAR_BLOCKS=$((last - first + 1 - vfirst))
+ fi
+ VAR_BLOCKS=${VAR_BLOCKS:-2097147}
+ if [ -x "$MKAPFS" ]; then
+@@ -520,7 +523,7 @@ if [ -n "${STOREFRONT:-}" ]; then
+ 	# work. locationd signs gs-loc by a different path (NOT the AMSMescalSession sapd hook), so it never needed
+ 	# this inject. => locationd is REMOVED from the list below. demod/momentsd are kept (no observed hang); if
+ 	# a non-signing daemon ever hangs the same way, drop it here too.
+-	echo "/hakios/lib/libhakios-mescal.dylib appstored itunesstored itunescloudd storekitd storekitagent gamed musicd videosubscriptionsd bookassetd bookdatastored promotedcontentd sportsd watchlistd attributionkitd appinstallationmetricsd managedappdistributiond askpermissiond mediasetupd appconduitd appmanagedfeaturesd companiond demod momentsd networkserviceproxy AppStore MobileStore Music Books News Podcasts Weather WeatherWidget com.apple.weatherkit.authservice" >> $T/etc/inject.conf
++	echo "/hakios/lib/libhakios-mescal.dylib appstored itunesstored itunescloudd storekitd storekitagent gamed musicd videosubscriptionsd bookassetd bookdatastored promotedcontentd sportsd watchlistd attributionkitd appinstallationmetricsd managedappdistributiond askpermissiond mediasetupd appconduitd appmanagedfeaturesd companiond demod momentsd networkserviceproxy MobileStore Music Books News Podcasts Weather WeatherWidget com.apple.weatherkit.authservice" >> $T/etc/inject.conf
+ 	# sapd ON THE PHONE: the SAP/Mescal signer the inject above POSTs to at 127.0.0.1:8099. It is ipatool's
+ 	# engine -- Apple's macOS CoreFP run in a Unicorn x86 emulator -- cross-built for ios/arm64 on Linux
+ 	# (tools/sapd/build-ios.sh). The binary (8.6 MB) and its SAP asset cache (37 MB) are
+@@ -643,7 +646,7 @@ fi
+ #  sets its own HOME to /usr/local/sapd-home, since the runner forces HOME=/var/mobile. The system image places
+ #  sapd on the flash with SAPD_DIR, so the line is harmless when it is absent: exec fails and the store falls back.
+ #  xtra_fetch waits, at a minute's pace, for the modem's GNSS receiver, which is there with modem=1 alone.)
+-{ echo "/hakios/bin/var_store watch &"; echo "/var/jb/bin/sh /var/jb/prep.sh &"; [ -n "${SAPD_RC:-}" ] && echo "/usr/local/sapd >> /var/sapd.log &"; echo "/hakios/bin/xtra_fetch >> /var/xtra.log &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
++{ echo "/hakios/bin/var_store watch &"; echo "/var/jb/bin/sh /var/jb/prep.sh &"; [ -n "${SAPD_RC:-}" ] && echo "/usr/local/sapd >> /var/sapd.log &"; [ -f "$T/etc/ssh/dropbear_ed25519_host_key" ] && echo "/hakios/bin/dropbear -F -E -s -p 22 -r /hakios/etc/ssh/dropbear_ed25519_host_key -D /hakios/etc/ssh &"; echo "/hakios/bin/xtra_fetch >> /var/xtra.log &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
+ # The image is what somebody would be handed to run this on a second phone, and two of the things put in it
+ # are secrets: the Wi-Fi network's name and passphrase, and this machine's ssh keys. One small file each in
+ # an image of megabytes: said here, and the image is then readable by its owner alone.
+diff --git a/drivers/board/adsp.c b/drivers/board/adsp.c
+index 26f43a2..d72ad50 100644
+--- a/drivers/board/adsp.c
++++ b/drivers/board/adsp.c
+@@ -1150,6 +1150,12 @@ dsp_ask_to_stop(uint32_t bound_ms)
+ 
+ static void link_stop(void);
+ 
++static bool skip_auth, skip_watch, skip_stop;
++static bool skip_stop_ask, skip_stop_scm, skip_stop_mbox, skip_stop_rails;
++static bool keep_rails;
++static bool skip_handover;
++static uint32_t ready_ms = 3000;
++
+ /* Asked to stop, then shut down by TrustZone, then the always-on processor told that the image is gone. */
+ static bool
+ dsp_shutdown(const char *why)
+@@ -1158,11 +1164,25 @@ dsp_shutdown(const char *why)
+ 	int32_t result;
+ 
+ 	printf("adsp: %u: %s: the audio DSP is asked to stop, then TrustZone to shut it down\n", step, why);
++	if (skip_stop) {
++		printf("adsp: %u: %s: the shutdown is skipped (adsp_skip_stop)\n", step, why);
++		return true;
++	}
+ 	if (!leaving) {
+ 		link_stop();
+ 	}
+-	stopped_by_its_word = dsp_ask_to_stop(leaving ? 2000 : 5000);
+-	result = scm("to shut the audio DSP down", SCM_PAS_SHUTDOWN, SCM_ONE_VALUE, PAS_ADSP, 0, 0, &answer);
++	if (skip_stop_ask) {
++		printf("adsp: %u: the ask to stop is skipped (adsp_skip_stop_ask)\n", step);
++	} else {
++		stopped_by_its_word = dsp_ask_to_stop(leaving ? 2000 : 5000);
++	}
++	if (skip_stop_scm) {
++		printf("adsp: %u: the TrustZone shutdown is skipped (adsp_skip_stop_scm)\n", step);
++		result = 0;
++		answer = 0;
++	} else {
++		result = scm("to shut the audio DSP down", SCM_PAS_SHUTDOWN, SCM_ONE_VALUE, PAS_ADSP, 0, 0, &answer);
++	}
+ 	if (result != 0 || answer != 0) {
+ 		printf("adsp: %u: TRUSTZONE DOES NOT SHUT THE AUDIO DSP DOWN: the call returns %d, its answer is %#llx\n", step, result,
+ 		    answer);
+@@ -1174,9 +1194,18 @@ dsp_shutdown(const char *why)
+ 	wr(ipcc.base + IPCC_DISABLE, IPCC_LPASS << 16 | IPCC_GLINK);   /* (both of the two step 7 listened for) */
+ 	doorbells();
+ 	dsp_started = false;
+-	mailbox_send("{class: image, res: load_state, name: adsp, val: off}");
++	if (skip_stop_mbox) {
++		printf("adsp: %u: the mailbox message off is skipped (adsp_skip_stop_mbox)\n", step);
++	} else {
++		mailbox_send("{class: image, res: load_state, name: adsp, val: off}");
++	}
+ 	if (rails_asked) {
+-		rails(0);
++		if (skip_stop_rails || keep_rails) {
++			printf("adsp: %u: giving the rails back is skipped (%s)\n", step, skip_stop_rails ? "adsp_skip_stop_rails" :
++			    "adsp_keep_rails");
++		} else {
++			rails(0);
++		}
+ 		rails_asked = false;
+ 	}
+ 	return true;
+@@ -1219,8 +1248,8 @@ step_header(void)
+ 	hakios_cache_flush(page, page + PAGE_SIZE);
+ 	hakios_barrier();
+ 	result = scm("to take the audio DSP's header", SCM_PAS_INIT_IMAGE, SCM_VALUE_AND_BUFFER, PAS_ADSP, kvtophys(page), 0, &answer);
+-	/* (TrustZone has taken its copy by the time the call returns: Linux's qcom_scm_pas_init_image() frees it then too) */
+-	kmem_free(kernel_map, page, PAGE_SIZE);
++	/* (as board/wifi.c and board/adreno.c: the page stays ours, never freed: TrustZone reads it again at the
++	 * authentication, and a page given back may be reused by then) */
+ 	if (result != 0 || answer != 0) {
+ 		printf("adsp: %u: TRUSTZONE DOES NOT TAKE THE HEADER: the call returns %d, its answer is %#llx\n", step, result, answer);
+ 		return false;
+@@ -1472,6 +1501,13 @@ step_start(void)
+ 		lck_mtx_unlock(&dsp_lock);
+ 		return false;
+ 	}
++	if (skip_auth) {
++		printf("adsp: %u: the authentication is skipped (adsp_skip_auth)\n", step);
++		rails(0);
++		rails_asked = false;
++		lck_mtx_unlock(&dsp_lock);
++		return false;
++	}
+ 	result = scm("to authenticate the audio DSP's image and start it", SCM_PAS_AUTH_AND_RESET, SCM_ONE_VALUE, PAS_ADSP, 0, 0,
+ 	    &answer);
+ 	doorbell.since = started = now_us();
+@@ -1489,6 +1525,10 @@ step_start(void)
+ 	lck_mtx_unlock(&dsp_lock);
+ 	printf("adsp: %u: TRUSTZONE HAS AUTHENTICATED THE IMAGE AND LET THE AUDIO DSP OUT OF RESET; watching for %u s\n", step,
+ 	    wait_seconds);
++	if (skip_watch) {
++		printf("adsp: %u: the watch is skipped (adsp_skip_watch)\n", step);
++		return true;
++	}
+ 	limit = started + wait_seconds * 1000000ull;
+ 	for (;;) {
+ 		now = now_us();
+@@ -1511,7 +1551,7 @@ step_start(void)
+ 			state = dsp_state(&words);
+ 			if ((state & DSP_READY) && ready_at == 0) {
+ 				ready_at = now;
+-				limit = now + 3000000ull;
++				limit = now + (uint64_t)(ready_ms ? ready_ms : 1) * 1000ull;
+ 				printf("adsp: %u: THE AUDIO DSP SAYS IT IS UP: \"slave-kernel\" says %#x, %llu.%03llu ms after TrustZone started "
+ 				    "it\n", step, state, (now - started) / 1000, (now - started) % 1000);
+ 			}
+@@ -1519,12 +1559,20 @@ step_start(void)
+ 				handed_over = true;
+ 				printf("adsp: %u: the DSP says it has asked for its own power (bit 2), %llu.%03llu ms after the start: ours is "
+ 				    "given back\n", step, (now - started) / 1000, (now - started) % 1000);
++				if (skip_handover) {
++					printf("adsp: %u: the handover is skipped (adsp_skip_handover)\n", step);
++				} else {
+ 				lck_mtx_lock(&dsp_lock);
+ 				if (rails_asked) {
+-					rails(0);
+-					rails_asked = false;
++					if (keep_rails) {
++						printf("adsp: %u: the proxy rails are kept (adsp_keep_rails)\n", step);
++					} else {
++						rails(0);
++						rails_asked = false;
++					}
+ 				}
+ 				lck_mtx_unlock(&dsp_lock);
++				}
+ 			}
+ 			if (state & DSP_FATAL) {
+ 				printf("adsp: %u: THE AUDIO DSP SAYS IT HAS GIVEN UP\n", step);
+@@ -3258,9 +3306,14 @@ hakios_adsp_stop(void)
+ 		}
+ 		down = dsp_shutdown("the run is about to end");
+ 		/* (said again at the end: a long run's log keeps its beginning and its end, and the middle may be gone) */
+-		tell("adsp: the audio DSP is off: it had been up%s (node %u, %u services; audio services %s), it %s, and TrustZone %s\n",
+-		    node ? " and linked" : ", NOT LINKED", node, services, audio_up ? "up" : "NOT UP", stopped_by_its_word ?
+-		    "stopped when asked" : "DID NOT SAY IT HAD STOPPED", down ? "has shut it down" : "DID NOT SHUT IT DOWN");
++		if (skip_stop) {
++			tell("adsp: the audio DSP is left running (adsp_skip_stop=1; node %u, %u services; audio services %s)\n",
++			    node, services, audio_up ? "up" : "NOT UP");
++		} else {
++			tell("adsp: the audio DSP is off: it had been up%s (node %u, %u services; audio services %s), it %s, and TrustZone %s\n",
++			    node ? " and linked" : ", NOT LINKED", node, services, audio_up ? "up" : "NOT UP", stopped_by_its_word ?
++			    "stopped when asked" : "DID NOT SAY IT HAD STOPPED", down ? "has shut it down" : "DID NOT SHUT IT DOWN");
++		}
+ 	}
+ 	lck_mtx_unlock(&dsp_lock);
+ }
+@@ -3338,6 +3391,16 @@ hakios_adsp_init(void)
+ 	if (last_step == 0 && (!PE_parse_boot_argn("adsp", &on, sizeof(on)) || on != 1)) {
+ 		return;
+ 	}
++	skip_auth = option("adsp_skip_auth");
++	skip_watch = option("adsp_skip_watch");
++	skip_stop = option("adsp_skip_stop");
++	skip_stop_ask = option("adsp_skip_stop_ask");
++	skip_stop_scm = option("adsp_skip_stop_scm");
++	skip_stop_mbox = option("adsp_skip_stop_mbox");
++	skip_stop_rails = option("adsp_skip_stop_rails");
++	keep_rails = option("adsp_keep_rails");
++	skip_handover = option("adsp_skip_handover");
++	PE_parse_boot_argn("adsp_ready_ms", &ready_ms, sizeof(ready_ms));
+ 	if (!hakios_board_has(HAKIOS_HAS_ADSP) || board->adsp.firmware == NULL || board->adsp.memory == 0 ||
+ 	    board->adsp.memory_size == 0) {
+ 		printf("adsp: adsp=1 and adsp_step=N are for a phone's audio DSP: this board's board.dts lists no \"adsp\" with "
+diff --git a/drivers/board/backlight.c b/drivers/board/backlight.c
+index 8502351..91d9d06 100644
+--- a/drivers/board/backlight.c
++++ b/drivers/board/backlight.c
+@@ -370,10 +370,9 @@ static bool found_known, found_cmd_mode;
+ static uint32_t found_dma_control;
+ 
+ static bool
+-dcs_send(uint32_t raw)
++dcs_send_words(const uint32_t *words, unsigned n, uint32_t length, const char *what, uint32_t value)
+ {
+-	uint32_t words[4], length = 0, control, dma_control;
+-	unsigned n = bl_dcs_brightness_words(raw, profile.bytes, profile.little_endian, 0, words, &length);
++	uint32_t control, dma_control;
+ 	bool sent, error;
+ 	uint64_t began = now_us();
+ 
+@@ -440,7 +439,7 @@ dcs_send(uint32_t raw)
+ 	if (!sent) {
+ 		/* (one may be lost to a moment's trouble; more in a row and the controller is not listening) */
+ 		broken = broken || ++unsent >= DCS_UNSENT_MAX;
+-		say("backlight: dcs: brightness %u NOT SENT in 20 ms (int %#x, status %#x)%s\n", raw, rd(dsi + DSI_INT_CTRL),
++		say("backlight: dcs: %s %u NOT SENT in 20 ms (int %#x, status %#x)%s\n", what, value, rd(dsi + DSI_INT_CTRL),
+ 		    rd(dsi + DSI_STATUS), broken ? ": no more commands this run" : "");
+ 		return false;
+ 	}
+@@ -448,13 +447,64 @@ dcs_send(uint32_t raw)
+ 	/* said once, not again for every command after it while the controller keeps saying it */
+ 	error = (rd(dsi + DSI_INT_CTRL) & INT_ERROR) != 0;
+ 	if (error && !error_said) {
+-		say("backlight: dcs: the controller reports an error after brightness %u (int %#x)\n", raw, rd(dsi + DSI_INT_CTRL));
++		say("backlight: dcs: the controller reports an error after %s %u (int %#x)\n", what, value, rd(dsi + DSI_INT_CTRL));
+ 	}
+ 	error_said = error;
+ 	(void)began;
+ 	return true;
+ }
+ 
++static bool
++dcs_send(uint32_t raw)
++{
++	uint32_t words[4], length = 0;
++	unsigned n = bl_dcs_brightness_words(raw, profile.bytes, profile.little_endian, 0, words, &length);
++
++	return dcs_send_words(words, n, length, "brightness", raw);
++}
++
++/*
++ * Panel refresh-rate switch (60/90 Hz) for Xiaomi lisa command-mode DSC OLED panels:
++ *   panel_refresh=36  k9d 36-02-0a (Tianma/Samsung): DCS 0x2F = 0x02 (60 Hz), 0x01 (90 Hz)
++ *   panel_refresh=42  k9d 42-0d-0b (CSOT):           DCS 0x6C = 0x00 (60 Hz), 0x01 (90 Hz)
++ *   panel_refresh=0   disabled (default; keeps bootloader timing untouched)
++ */
++static uint32_t panel_refresh_kind;
++static volatile uint32_t panel_refresh_hz = 60;
++
++bool
++hakios_display_set_hz(uint32_t hz)
++{
++	uint32_t words[4], length = 0;
++	uint8_t cmd, val;
++	unsigned n;
++
++	if (hz != 60 && hz != 90) {
++		return false;
++	}
++	if (panel_refresh_kind == 36) {
++		cmd = 0x2f;
++		val = hz == 90 ? 0x01 : 0x02;
++	} else if (panel_refresh_kind == 42) {
++		cmd = 0x6c;
++		val = hz == 90 ? 0x01 : 0x00;
++	} else {
++		panel_refresh_hz = hz;
++		return false;
++	}
++	if (profile.backend != BL_DCS || broken) {
++		return false;
++	}
++	n = bl_dcs_short1_words(cmd, val, 0, words, &length);
++	if (!dcs_send_words(words, n, length, "refresh-hz", hz)) {
++		return false;
++	}
++	panel_refresh_hz = hz;
++	say("backlight: dcs: panel refresh switched to %u Hz (panel %u, DCS 0x%02x = 0x%02x)\n",
++	    hz, panel_refresh_kind, cmd, val);
++	return true;
++}
++
+ /* ---- the light, followed ------------------------------------------------------------------------- */
+ 
+ /* the light at `level': false when the panel could not be told (then it is to be tried again) */
+@@ -719,6 +769,31 @@ SYSCTL_PROC(_hw_backlight, OID_AUTO, backend, CTLTYPE_STRING | CTLFLAG_RD | CTLF
+ SYSCTL_PROC(_hw_backlight, OID_AUTO, als, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 1, sysctl_names, "A",
+     "where the light readings come from");
+ 
++SYSCTL_NODE(_hw, OID_AUTO, display, CTLFLAG_RW | CTLFLAG_LOCKED, 0, "panel refresh control");
++
++extern void hakios_fb_set_hz(uint32_t hz);
++
++static int
++sysctl_display_hz SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	uint32_t value = panel_refresh_hz;
++	int changed = 0;
++	int error = sysctl_io_number(req, value, sizeof(value), &value, &changed);
++
++	if (error != 0 || !changed) {
++		return error;
++	}
++	if (!hakios_display_set_hz(value)) {
++		return EINVAL;
++	}
++	hakios_fb_set_hz(value);
++	return 0;
++}
++
++SYSCTL_PROC(_hw_display, OID_AUTO, hz, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++    NULL, 0, sysctl_display_hz, "IU", "panel refresh rate (60 or 90)");
++
+ /* ---- start and end ------------------------------------------------------------------------------- */
+ 
+ void
+@@ -728,6 +803,9 @@ hakios_backlight_init(void)
+ 	uint32_t value;
+ 
+ 	bl_choose();
++	if (PE_parse_boot_argn("panel_refresh", &value, sizeof(value))) {
++		panel_refresh_kind = value;
++	}
+ 	if (PE_parse_boot_argn("bl_level", &value, sizeof(value))) {
+ 		user_level = value > BL_LEVEL_MAX ? BL_LEVEL_MAX : value;
+ 	}
+@@ -747,6 +825,9 @@ hakios_backlight_init(void)
+ 		say("backlight: dcs: the panel's brightness is ours: %u to %u, %u byte%s%s, %s mode\n", profile.raw_min,
+ 		    profile.raw_max, profile.bytes, profile.bytes == 1 ? "" : "s", profile.bytes == 2 ?
+ 		    (profile.little_endian ? " LSB first" : " MSB first") : "", profile.video_mode ? "video" : "command");
++		if (panel_refresh_kind != 0 && PE_parse_boot_argn("fb_hz", &value, sizeof(value)) && (value == 60 || value == 90)) {
++			(void)hakios_display_set_hz(value);
++		}
+ 	}
+ 	if (profile.backend == BL_NONE) {
+ 		return;
+diff --git a/drivers/board/backlight_core.h b/drivers/board/backlight_core.h
+index 5ba7665..b11ebc1 100644
+--- a/drivers/board/backlight_core.h
++++ b/drivers/board/backlight_core.h
+@@ -212,6 +212,22 @@ bl_step(uint32_t now, uint32_t target)
+ #define DSI_CMD_LAST                    0x80
+ #define DSI_CMD_LONG                    0x40
+ 
++static inline unsigned
++bl_dcs_short1_words(uint8_t cmd, uint8_t value, unsigned channel, uint32_t words[4], uint32_t *length_out)
++{
++	uint8_t b[4];
++
++	channel &= 3;
++	b[0] = cmd;
++	b[1] = value;
++	b[2] = (uint8_t)(channel << 6 | DSI_DT_DCS_SHORT_WRITE_1);
++	b[3] = DSI_CMD_LAST;
++	*length_out = 4;
++	words[0] = (uint32_t)b[0] | (uint32_t)b[1] << 8 | (uint32_t)b[2] << 16 | (uint32_t)b[3] << 24;
++	words[1] = 0;
++	return 2;
++}
++
+ static inline unsigned
+ bl_dcs_brightness_words(uint32_t raw, unsigned bytes, bool little_endian, unsigned channel, uint32_t words[4],
+     uint32_t *length_out)
+@@ -219,17 +235,15 @@ bl_dcs_brightness_words(uint32_t raw, unsigned bytes, bool little_endian, unsign
+ 	uint8_t b[16];
+ 	unsigned length, n;
+ 
++	if (bytes == 1) {
++		return bl_dcs_short1_words(DCS_SET_DISPLAY_BRIGHTNESS, (uint8_t)(raw > 0xff ? 0xff : raw), channel,
++		    words, length_out);
++	}
+ 	for (unsigned i = 0; i < sizeof(b); i++) {
+ 		b[i] = 0xff;
+ 	}
+ 	channel &= 3;
+-	if (bytes == 1) {
+-		b[0] = DCS_SET_DISPLAY_BRIGHTNESS;
+-		b[1] = (uint8_t)(raw > 0xff ? 0xff : raw);
+-		b[2] = (uint8_t)(channel << 6 | DSI_DT_DCS_SHORT_WRITE_1);
+-		b[3] = DSI_CMD_LAST;
+-		length = 4;
+-	} else if (bytes == 2) {
++	if (bytes == 2) {
+ 		raw = raw > 0xffff ? 0xffff : raw;
+ 		b[0] = 3;                       /* word count, low byte */
+ 		b[1] = 0;                       /* ... high byte */
+diff --git a/drivers/board/board.h b/drivers/board/board.h
+index fa7b080..f93d086 100644
+--- a/drivers/board/board.h
++++ b/drivers/board/board.h
+@@ -67,6 +67,8 @@ enum {
+ 	                                         * FT6x36 ...) on I2C, wired as touch-i2c { } says (board/ft5x06.c) */
+ 	HAKIOS_HAS_BLUETOOTH_WCN6750 = 1u << 22, /* a WCN6750's Bluetooth on serial engine 7 of the first QUP, BT_EN on pin 85,
+ 	                                         * as redwood has it (board/bt_wcn6750.c, board/bt_host.c) */
++	HAKIOS_HAS_SPEAKER_TFA9873   = 1u << 23, /* two NXP TFA9873 smart amplifiers on I2C (board/speaker.c, board/sound.c) */
++	HAKIOS_HAS_HAPTIC_AW8624     = 1u << 24, /* an Awinic AW8624 vibration motor driver on I2C (board/haptic.c) */
+ 	HAKIOS_HAS_CPUFREQ_SCMI = 1u << 16,     /* CPU performance queries via SCMI */
+ };
+ 
+@@ -320,6 +322,8 @@ struct hakios_board {
+ 		uint8_t sound_pin[4];           /* the sound's own pins: bit clock, frame sync, data in, data out */
+ 		uint8_t sound_function;         /* which of those pins' functions is the sound's (the SoC's first MI2S: 1) */
+ 		uint8_t tdm;                    /* which of the SoC's TDM interfaces they are on: 0 the primary ... 4 the quinary */
++		int8_t reset[2];                /* optional reset GPIOs (TFA9873); -1 if none */
++		int8_t switch_pin;              /* optional speaker switch GPIO (TFA9873); -1 if none */
+ 	} speaker;
+ 
+ 	/*
+diff --git a/drivers/board/camera.c b/drivers/board/camera.c
+index 1279298..96bb295 100644
+--- a/drivers/board/camera.c
++++ b/drivers/board/camera.c
+@@ -148,6 +148,11 @@ static const struct chip {
+ 	{ "S5KHM2SD", "camera-s5khm2sd.tab", REGS_SMIA, 1, 2, true, 32, 0x800 },
+ 	{ "OV16A1Q", "camera-ov16a1q.tab", REGS_OV16, 3, 0, false, 0x100, 0xf80 },
+ 	{ "S5K4H7", "camera-s5k4h7.tab", REGS_SMIA, 1, 2, false, 32, 0x200 },
++	/* Xiaomi 11 Lite 5G NE (lisa): verified against com.qti.sensormodule.lisa_*.bin */
++	{ "S5KGW3", "camera-s5kgw3.tab", REGS_SMIA, 2, 2, false, 32, 0x800 },
++	{ "S5K3T2", "camera-s5k3t2.tab", REGS_SMIA, 2, 2, false, 32, 0x200 },
++	{ "IMX355", "camera-imx355.tab", REGS_SMIA, 3, 3, false, 32, 0x1ff },
++	{ "S5K5E9", "camera-s5k5e9.tab", REGS_SMIA, 1, 1, false, 32, 0x200 },
+ };
+ /* a sensor as the rest of this file works on it: the board's wiring, its chip's ways, its clocks' registers */
+ struct sensor_hw {
+diff --git a/drivers/board/goodix.c b/drivers/board/goodix.c
+index 7f44389..f0d9943 100644
+--- a/drivers/board/goodix.c
++++ b/drivers/board/goodix.c
+@@ -161,34 +161,51 @@ rpmh_write(const uint32_t *address, const uint32_t *data, unsigned count)
+ 
+ static uint32_t io_supply;      /* the regulator's RPMh address, once the supply has been asked for */
+ static bool io_voted;           /* ... and the request sent: it is withdrawn when the chip is powered down */
++static uint32_t avdd_supply;    /* optional analog RPMh supply (e.g. ldoc7 3.0 V on lisa GT9897T) */
++static bool avdd_voted;
+ 
+-/* The chip's I/O supply: 1.8 V from the regulator the board names (touch { } io-supply: for example "ldoc2", LDO2 of a PM8350C). Nothing else is connected to it. */
++/* Switch an RPMh regulator on at `mv` millivolts in HPM. */
+ static bool
+-io_supply_on(void)
++rpmh_supply_on(const char *name, uint32_t mv, const char *label, uint32_t *out_base, bool *out_voted)
+ {
+-	uint32_t base = rpmh_address(WIRED->io_supply);
++	uint32_t base = rpmh_address(name);
+ 	uint32_t address[3] = { base + VRM_VOLTAGE, base + VRM_ENABLE, base + VRM_MODE };
+-	uint32_t data[3] = { 1800, 1, VRM_MODE_LDO_HPM };
++	uint32_t data[3] = { mv, 1, VRM_MODE_LDO_HPM };
+ 	const char *problem;
+ 
+ 	/* addresses of regulators ("VRM") have 4 in bits 19:16; anything else is not what we are looking for */
+ 	if (base == 0 || (base >> 16 & 0xf) != 4) {
+-		printf("goodix: RPMh: no regulator \"%s\" (address %#x)\n", WIRED->io_supply, base);
++		printf("goodix: RPMh: no regulator \"%s\" (address %#x)\n", name, base);
+ 		return false;
+ 	}
+-	printf("goodix: RPMh: %s is at %#x; slot status %#x, control %#x, irq enable %#x status %#x\n", WIRED->io_supply, base,
++	printf("goodix: RPMh: %s is at %#x; slot status %#x, control %#x, irq enable %#x status %#x\n", name, base,
+ 	    rd(TCS(TCS_STATUS)), rd(TCS(TCS_CONTROL)), rd(TCS(TCS_IRQ_ENABLE)), rd(TCS(TCS_IRQ_STATUS)));
+-	io_supply = base;
++	*out_base = base;
+ 	problem = rpmh_write(address, data, 3);
+ 	/* (a request without an answer was triggered all the same and may be in force: withdrawn like one that was answered, as board/ddr.c does) */
+-	io_voted = problem == NULL || strcmp(problem, RPMH_SAYS_NO_ANSWER) == 0;
++	*out_voted = problem == NULL || strcmp(problem, RPMH_SAYS_NO_ANSWER) == 0;
+ 	if (problem != NULL) {
+ 		return false;
+ 	}
+-	printf("goodix: I/O supply on (1.8 V)\n");
++	printf("goodix: %s supply on (%u mV)\n", label, mv);
+ 	return true;
+ }
+ 
++static bool
++io_supply_on(void)
++{
++	return rpmh_supply_on(WIRED->io_supply, 1800, "I/O", &io_supply, &io_voted);
++}
++
++static bool
++analog_supply_on(void)
++{
++	if (WIRED->analog_supply == NULL) {
++		return false;
++	}
++	return rpmh_supply_on(WIRED->analog_supply, 3000, "analog", &avdd_supply, &avdd_voted);
++}
++
+ /* The I/O supply's request withdrawn. True when RPMh has said it is done: then the chip has no supply of ours. */
+ static bool
+ io_supply_off(void)
+@@ -203,6 +220,19 @@ io_supply_off(void)
+ 	return true;
+ }
+ 
++static bool
++analog_supply_off(void)
++{
++	uint32_t address = avdd_supply + VRM_ENABLE, off = 0;
++
++	if (rpmh_write(&address, &off, 1) != NULL) {
++		return false;
++	}
++	avdd_voted = false;
++	printf("goodix: analog supply off\n");
++	return true;
++}
++
+ /* ---- clocks (GCC) -------------------------------------------------------------------------------- */
+ 
+ #define GCC_PHYS                (hakios_board()->clocks.gcc)    /* the SoC file's clocks { } */
+@@ -332,15 +362,21 @@ static bool (*spi_transfer)(const uint8_t *tx, uint8_t *rx, uint32_t length);
+ 
+ /* ---- the Goodix chip ------------------------------------------------------------------------------- */
+ 
+-#define GOODIX_FW_VERSION       0x10014         /* 28 bytes */
+-#define GOODIX_IC_INFO          0x10070         /* a 16-bit length, then that many bytes */
++#define GOODIX_FW_VERSION_BRLD  0x10014         /* GT9916 (Berlin-D): 28 bytes, 3 dummy SPI read bytes */
++#define GOODIX_IC_INFO_BRLD     0x10070
++#define GOODIX_FW_VERSION_BRLA  0x1000c         /* GT9897T (Berlin-A/B): 28 bytes, 4 dummy SPI read bytes */
++#define GOODIX_IC_INFO_BRLA     0x10068
++#define GOODIX_SPI_MODE_REG     0xc900
+ #define GOODIX_MAX_READ         1024
+ #define GOODIX_MAX_TOUCHES      10
+ #define GOODIX_STATUS_TOUCH     0x80
+ #define GOODIX_STATUS_REQUEST   0x40
+ #define GOODIX_REQUEST_RESET    3
+ 
+-static uint8_t spi_tx[8 + GOODIX_MAX_READ], spi_rx[8 + GOODIX_MAX_READ];
++static uint8_t spi_tx[9 + GOODIX_MAX_READ], spi_rx[9 + GOODIX_MAX_READ];
++static uint32_t goodix_read_dummy = 3;
++static uint32_t goodix_fw_version_addr = GOODIX_FW_VERSION_BRLD;
++static uint32_t goodix_ic_info_addr = GOODIX_IC_INFO_BRLD;
+ static uint32_t touch_address, command_address;
+ static const char *report_rate = "240";        /* what the status line says (touch_rate=480) */
+ static uint32_t max_x, max_y;   /* the board's touch { } coordinates; the chip may say otherwise */
+@@ -348,6 +384,8 @@ static uint32_t max_x, max_y;   /* the board's touch { } coordinates; the chip m
+ static bool
+ goodix_read(uint32_t address, uint8_t *data, uint32_t length)
+ {
++	uint32_t prefix = 5 + goodix_read_dummy;
++
+ 	if (length > GOODIX_MAX_READ) {
+ 		return false;
+ 	}
+@@ -356,12 +394,14 @@ goodix_read(uint32_t address, uint8_t *data, uint32_t length)
+ 	spi_tx[2] = (uint8_t)(address >> 16);
+ 	spi_tx[3] = (uint8_t)(address >> 8);
+ 	spi_tx[4] = (uint8_t)address;
+-	spi_tx[5] = spi_tx[6] = spi_tx[7] = 0xff;
+-	memset(spi_tx + 8, 0, length);
+-	if (!spi_transfer(spi_tx, spi_rx, 8 + length)) {
++	for (uint32_t i = 0; i < goodix_read_dummy; i++) {
++		spi_tx[5 + i] = 0xff;
++	}
++	memset(spi_tx + prefix, 0, length);
++	if (!spi_transfer(spi_tx, spi_rx, prefix + length)) {
+ 		return false;
+ 	}
+-	memcpy(data, spi_rx + 8, length);
++	memcpy(data, spi_rx + prefix, length);
+ 	return true;
+ }
+ 
+@@ -418,33 +458,47 @@ touch_reset(void)
+ 	sleep_ms(100);
+ }
+ 
+-/* Is the chip there and running its firmware? Finds where it keeps the touch report. */
+ static bool
+-goodix_probe(bool verbose)
++goodix_probe_variant(bool verbose, uint32_t dummy, uint32_t fw_addr, uint32_t info_addr, const char *label)
+ {
+ 	static uint8_t info[GOODIX_MAX_READ];
+ 	uint8_t version[28];
+ 	uint32_t length, offset;
+ 
+-	if (!goodix_read(GOODIX_FW_VERSION, version, sizeof(version))) {
++	goodix_read_dummy = dummy;
++	goodix_fw_version_addr = fw_addr;
++	goodix_ic_info_addr = info_addr;
++	if (dummy == 4) {
++		/* GT9897T (Berlin-A/B): select SPI normal mode after reset (goodix_brl_hw.c) */
++		uint8_t mode_val = 0x01, mode_rd = 0;
++
++		for (int i = 0; i < 5; i++) {
++			(void)goodix_write(GOODIX_SPI_MODE_REG, &mode_val, 1);
++			if (goodix_read(GOODIX_SPI_MODE_REG, &mode_rd, 1) && mode_rd == mode_val) {
++				break;
++			}
++		}
++	}
++	if (!goodix_read(goodix_fw_version_addr, version, sizeof(version))) {
+ 		return false;
+ 	}
+ 	if (!goodix_checksum_ok(version, sizeof(version))) {
+ 		if (verbose) {
+-			printf("goodix: no valid firmware version: %02x %02x %02x %02x %02x %02x %02x %02x ... %02x %02x\n",
+-			    version[0], version[1], version[2], version[3], version[4], version[5], version[6], version[7],
+-			    version[26], version[27]);
++			printf("goodix: %s: no valid firmware version: %02x %02x %02x %02x %02x %02x %02x %02x ... %02x %02x\n",
++			    label, version[0], version[1], version[2], version[3], version[4], version[5], version[6],
++			    version[7], version[26], version[27]);
+ 		}
+ 		return false;
+ 	}
+-	printf("goodix: chip \"%.6s\", firmware \"%.8s\" %02x.%02x.%02x.%02x, sensor %u\n", (const char *)version,
+-	    (const char *)version + 10, version[18], version[19], version[20], version[21], version[23]);
++	printf("goodix: %s chip \"%.6s\", firmware \"%.8s\" %02x.%02x.%02x.%02x, sensor %u\n", label,
++	    (const char *)version, (const char *)version + 10, version[18], version[19], version[20], version[21],
++	    version[23]);
+ 
+-	if (!goodix_read(GOODIX_IC_INFO, info, 2)) {
++	if (!goodix_read(goodix_ic_info_addr, info, 2)) {
+ 		return false;
+ 	}
+ 	length = le16(info);
+-	if (length < 40 || length >= GOODIX_MAX_READ || !goodix_read(GOODIX_IC_INFO, info, length) ||
++	if (length < 40 || length >= GOODIX_MAX_READ || !goodix_read(goodix_ic_info_addr, info, length) ||
+ 	    !goodix_checksum_ok(info, length)) {
+ 		printf("goodix: bad chip description (length %u)\n", length);
+ 		return false;
+@@ -475,6 +529,16 @@ goodix_probe(bool verbose)
+ 	return touch_address != 0;
+ }
+ 
++/* Is the chip there and running its firmware? Finds where it keeps the touch report. */
++static bool
++goodix_probe(bool verbose)
++{
++	if (goodix_probe_variant(verbose, 3, GOODIX_FW_VERSION_BRLD, GOODIX_IC_INFO_BRLD, "berlin-d")) {
++		return true;
++	}
++	return goodix_probe_variant(verbose, 4, GOODIX_FW_VERSION_BRLA, GOODIX_IC_INFO_BRLA, "gt9897t");
++}
++
+ /*
+  * A command to the chip (Android's brl_send_cmd(): goodix_brl_hw.c of the phone's kernel): sixteen
+  * bytes at the command address -- state, acknowledgement, length, command, its data, and the sum of
+@@ -1189,9 +1253,18 @@ static bool looking_only;              /* touchscreen=-1 */
+ enum touch_chip { TOUCH_GOODIX, TOUCH_FOCALTECH };
+ static enum touch_chip touch_chip;
+ 
++static bool
++has_vendor_pins(void)
++{
++	return WIRED->vendor_pin[0] >= 0 && WIRED->vendor_pin[1] >= 0;
++}
++
+ static enum touch_chip
+ touch_chip_detect(void)
+ {
++	if (!has_vendor_pins()) {
++		return TOUCH_GOODIX;
++	}
+ 	gpio_configure(PIN_FOCALTECH_ID, 0, PULL_NONE, 2, false);
+ 	gpio_configure(PIN_GOODIX_ID, 0, PULL_NONE, 2, false);
+ 	if (gpio_get(PIN_GOODIX_ID) && !gpio_get(PIN_FOCALTECH_ID)) {
+@@ -1239,12 +1312,16 @@ chip_look(void)
+ static void
+ show_state(const char *when)
+ {
++	uint32_t avdd_cfg = WIRED->analog_enable >= 0 ? rd(GPIO_CFG(PIN_AVDD)) : 0;
++	uint32_t avdd_io = WIRED->analog_enable >= 0 ? rd(GPIO_IO(PIN_AVDD)) : 0;
++	unsigned s0 = has_vendor_pins() ? gpio_get(PIN_FOCALTECH_ID) : 0;
++	unsigned s1 = has_vendor_pins() ? gpio_get(PIN_GOODIX_ID) : 0;
++
+ 	printf("goodix: %s: votes %#x, clocks %#x %#x %#x, rate cfg %#x dfs %#x; pins cs/clk/mosi/miso cfg %#x %#x %#x %#x,"
+ 	    " reset %#x/%u, int %#x/%u, avdd %#x/%u, straps %u %u\n", when, rd(GCC_VOTE), rd(GCC_QUP_M_AHB_CBCR),
+ 	    rd(GCC_QUP_S_AHB_CBCR), rd(GCC_SE_CBCR), rd(GCC_SE_CFG), rd(GCC_SE_DFSR), rd(GPIO_CFG(PIN_CS)),
+ 	    rd(GPIO_CFG(PIN_CLK)), rd(GPIO_CFG(PIN_MOSI)), rd(GPIO_CFG(PIN_MISO)), rd(GPIO_CFG(PIN_RESET)),
+-	    rd(GPIO_IO(PIN_RESET)), rd(GPIO_CFG(PIN_INT)), rd(GPIO_IO(PIN_INT)), rd(GPIO_CFG(PIN_AVDD)), rd(GPIO_IO(PIN_AVDD)),
+-	    gpio_get(PIN_FOCALTECH_ID), gpio_get(PIN_GOODIX_ID));
++	    rd(GPIO_IO(PIN_RESET)), rd(GPIO_CFG(PIN_INT)), rd(GPIO_IO(PIN_INT)), avdd_cfg, avdd_io, s0, s1);
+ }
+ 
+ static bool reset_driven, int_pulled, avdd_on;    /* what power_on() did, for power_down() */
+@@ -1265,8 +1342,12 @@ power_on(void)
+ 	gpio_configure(PIN_INT, 0, PULL_UP, 8, false);
+ 	int_pulled = true;
+ 	sleep_ms(3);
+-	gpio_output(PIN_AVDD, true, PULL_NONE, 2);
+-	avdd_on = true;
++	if (WIRED->analog_enable >= 0) {
++		gpio_output(PIN_AVDD, true, PULL_NONE, 2);
++		avdd_on = true;
++	} else if (WIRED->analog_supply != NULL) {
++		(void)analog_supply_on();
++	}
+ 	sleep_ms(15);
+ 	return true;
+ }
+@@ -1292,6 +1373,9 @@ power_down(void)
+ 		gpio_output(PIN_AVDD, false, PULL_NONE, 2);
+ 		avdd_on = false;
+ 	}
++	if (avdd_voted) {
++		(void)analog_supply_off();
++	}
+ 	if (int_pulled) {
+ 		gpio_configure(PIN_INT, 0, PULL_NONE, 2, false);
+ 		int_pulled = false;
+@@ -1332,8 +1416,12 @@ bring_up(void)
+ 
+ 	show_state("as found");
+ 	touch_chip = touch_chip_detect();
+-	printf("goodix: ID gpio%u=%u gpio%u=%u: selected %s\n", PIN_GOODIX_ID, gpio_get(PIN_GOODIX_ID), PIN_FOCALTECH_ID,
+-	    gpio_get(PIN_FOCALTECH_ID), chip_name());
++	if (has_vendor_pins()) {
++		printf("goodix: ID gpio%u=%u gpio%u=%u: selected %s\n", PIN_GOODIX_ID, gpio_get(PIN_GOODIX_ID),
++		    PIN_FOCALTECH_ID, gpio_get(PIN_FOCALTECH_ID), chip_name());
++	} else {
++		printf("goodix: no vendor straps: selected %s\n", chip_name());
++	}
+ 	if (!power_on()) {
+ 		printf("goodix: the chip's I/O supply is not on: nothing more powered or driven\n");
+ 		return false;
+@@ -1439,9 +1527,13 @@ goodix_thread(__unused void *parameter, __unused wait_result_t result)
+ 	if (looking_only) {
+ 		/* (the clock controller and the pins are always reachable; the serial engine, behind its clocks, is not read) */
+ 		show_state("as found (touchscreen=-1: looking only)");
+-		printf("goodix: touchscreen=-1: the straps read gpio%u=%u gpio%u=%u (%s); nothing powered, configured or sent\n",
+-		    PIN_GOODIX_ID, gpio_get(PIN_GOODIX_ID), PIN_FOCALTECH_ID, gpio_get(PIN_FOCALTECH_ID),
+-		    gpio_get(PIN_GOODIX_ID) && !gpio_get(PIN_FOCALTECH_ID) ? "FocalTech" : "Goodix");
++		if (has_vendor_pins()) {
++			printf("goodix: touchscreen=-1: the straps read gpio%u=%u gpio%u=%u (%s); nothing powered, configured or sent\n",
++			    PIN_GOODIX_ID, gpio_get(PIN_GOODIX_ID), PIN_FOCALTECH_ID, gpio_get(PIN_FOCALTECH_ID),
++			    gpio_get(PIN_GOODIX_ID) && !gpio_get(PIN_FOCALTECH_ID) ? "FocalTech" : "Goodix");
++		} else {
++			printf("goodix: touchscreen=-1: no vendor straps (Goodix); nothing powered, configured or sent\n");
++		}
+ 		thread_terminate(current_thread());
+ 		return;
+ 	}
+@@ -1553,10 +1645,10 @@ hakios_goodix_init(void)
+ 		printf("touch: disabled: the SoC file does not say where the pins, the clock controller and RPMh are (pins { }, clocks { }, rpmh { })\n");
+ 		return;
+ 	}
+-	if (WIRED->serial_engine == 0 || WIRED->io_supply == NULL || WIRED->analog_enable < 0 || WIRED->vendor_pin[0] < 0 ||
+-	    WIRED->vendor_pin[1] < 0 || WIRED->max_x < 2 || WIRED->max_y < 2) {
+-		printf("touch: disabled: the board file does not say how the controller is wired (touch { }, with analog-enable, "
+-		    "vendor-pins and coordinates)\n");
++	if (WIRED->serial_engine == 0 || WIRED->io_supply == NULL ||
++	    (WIRED->analog_enable < 0 && WIRED->analog_supply == NULL) || WIRED->max_x < 2 || WIRED->max_y < 2) {
++		printf("touch: disabled: the board file does not say how the controller is wired (touch { }, with "
++		    "analog-enable or analog-supply, and coordinates)\n");
+ 		return;
+ 	}
+ 	max_x = focaltech_max_x = WIRED->max_x;
+diff --git a/drivers/board/haptic.c b/drivers/board/haptic.c
+index d1489e3..a0eddd1 100644
+--- a/drivers/board/haptic.c
++++ b/drivers/board/haptic.c
+@@ -939,9 +939,169 @@ serve(void)
+ 	}
+ }
+ 
++/* ---- Awinic AW8624 backend (Xiaomi 11 Lite 5G NE / lisa) ---------------------------------------- */
++
++#define AW8624_REG_ID           0x00
++#define AW8624_CHIPID_VAL       0x24
++#define AW8624_REG_SYSCTRL      0x04
++#define AW8624_REG_GO           0x05
++#define AW8624_REG_WAVSEQ1      0x07
++#define AW8624_REG_WAVSEQ2      0x08
++#define AW8624_REG_WAVLOOP1     0x0f
++#define AW8624_REG_BASE_ADDRH   0x21
++#define AW8624_REG_BASE_ADDRL   0x22
++#define AW8624_REG_DATDBG       0x3b
++#define AW8624_REG_RAMADDRH     0x40
++#define AW8624_REG_RAMADDRL     0x41
++#define AW8624_REG_RAMDATA      0x42
++#define AW8624_REG_GLB_STATE    0x47
++
++static bool
++aw8624_wait_standby(unsigned ms_max)
++{
++	uint8_t st = 0;
++
++	for (unsigned i = 0; i < ms_max; i++) {
++		if (regs_read(AW8624_REG_GLB_STATE, &st, 1) && (st & 0x0f) == 0) {
++			return true;
++		}
++		wait_ms(1);
++	}
++	return false;
++}
++
++static bool
++aw8624_load_waveforms(void)
++{
++	uint64_t size = 0;
++	const uint8_t *file = hakios_wifi_file("aw8624_haptic.bin", &size);
++	uint32_t sum = 0, base, length;
++	uint8_t addr[2];
++
++	if (file == NULL || size < 8) {
++		say("haptic: aw8624: no aw8624_haptic.bin in fw/\n");
++		return false;
++	}
++	for (uint64_t i = 2; i < size; i++) {
++		sum += file[i];
++	}
++	if ((sum & 0xffff) != (uint32_t)(file[0] << 8 | file[1])) {
++		say("haptic: aw8624: bad checksum in aw8624_haptic.bin\n");
++		return false;
++	}
++	base = (uint32_t)(file[2] << 8 | file[3]);
++	length = (uint32_t)size - 4;
++	addr[0] = (uint8_t)(base >> 8);
++	addr[1] = (uint8_t)base;
++	if (!aw8624_wait_standby(100)) {
++		return false;
++	}
++	/* Enter standby + RAM init mode (SYSCTRL bit 5=raminit, bit 2=play_mode RAM) */
++	if (!put(AW8624_REG_SYSCTRL, 0x20) || !put(AW8624_REG_BASE_ADDRH, addr[0]) ||
++	    !put(AW8624_REG_BASE_ADDRL, addr[1]) || !regs_write(AW8624_REG_RAMADDRH, addr, 2)) {
++		return false;
++	}
++	for (uint32_t at = 0; at < length; at += 32) {
++		unsigned n = length - at < 32 ? length - at : 32;
++
++		if (!regs_write(AW8624_REG_RAMDATA, file + 4 + at, n)) {
++			return false;
++		}
++	}
++	(void)put(AW8624_REG_SYSCTRL, 0x00);
++	say("haptic: aw8624: loaded %u bytes at %#x\n", length, base);
++	return true;
++}
++
++static void
++aw8624_stop(void)
++{
++	uint8_t zero = 0x00;
++
++	/* GO is a self-clearing trigger bit on AW8624; do not require readback == written. */
++	(void)regs_write(AW8624_REG_GO, &zero, 1);
++}
++
++static void
++aw8624_play(uint8_t seq, uint8_t gain, bool loop)
++{
++	uint8_t go = 0x01;
++
++	aw8624_stop();
++	(void)aw8624_wait_standby(50);
++	(void)put(AW8624_REG_SYSCTRL, 0x00);            /* RAM mode */
++	(void)put(AW8624_REG_DATDBG, gain);
++	(void)put(AW8624_REG_WAVSEQ1, seq);
++	(void)put(AW8624_REG_WAVSEQ2, 0x00);
++	(void)put(AW8624_REG_WAVLOOP1, loop ? 0xf0 : 0x00);
++	(void)regs_write(AW8624_REG_GO, &go, 1);
++}
++
++static void
++aw8624_thread(__unused void *parameter, __unused wait_result_t result)
++{
++	uint8_t id = 0;
++
++	tlmm = ml_io_map(TLMM_PHYS, TLMM_SIZE);
++	show_pins();
++	if (level >= 2) {
++		reset_pin(false);
++		wait_ms(5);
++		reset_pin(true);
++		wait_ms(8);
++	}
++	if (!regs_read(AW8624_REG_ID, &id, 1) || id != AW8624_CHIPID_VAL) {
++		say("haptic: aw8624: expected ID 0x24 at %#x, got 0x%02x\n", AW_ADDRESS, id);
++		thread_terminate(current_thread());
++		return;
++	}
++	say("haptic: AW8624 found (ID 0x%02x)\n", id);
++	if (level >= 3 && aw8624_load_waveforms()) {
++		if (level == 4) {
++			uint32_t effect = 1;
++
++			PE_parse_boot_argn("haptic_effect", &effect, sizeof(effect));
++			aw8624_play((uint8_t)(effect > 10 ? 1 : effect), 0x80, false);
++			wait_ms(120);
++			aw8624_stop();
++		} else if (level == 5) {
++			uint64_t seen_onset = 0, playing_since = 0;
++			bool playing = false;
++
++			HakiosHapticsReady();
++			while (!leaving && !broken) {
++				uint64_t now = now_us();
++				uint64_t cur_onset = __atomic_load_n(&onset_us, __ATOMIC_SEQ_CST);
++				uint64_t last_heard = __atomic_load_n(&heard_us, __ATOMIC_SEQ_CST);
++
++				if (cur_onset != seen_onset && cur_onset != 0) {
++					seen_onset = cur_onset;
++					aw8624_play(1, gain_for(heard_peak), false);
++					playing = true;
++					playing_since = now;
++				} else if (playing && ((now - last_heard > 30000) || (now - playing_since > HAPTIC_MAX_MS * 1000ull))) {
++					aw8624_stop();
++					playing = false;
++				}
++				assert_wait_timeout((event_t)&onset_frames, THREAD_UNINT, 8000, NSEC_PER_USEC);
++				thread_block(THREAD_CONTINUE_NULL);
++			}
++			aw8624_stop();
++			if (!leaving) {
++				HakiosHapticsGone();
++			}
++		}
++	}
++	thread_terminate(current_thread());
++}
++
+ static void
+ haptic_thread(__unused void *parameter, __unused wait_result_t result)
+ {
++	if (hakios_board_has(HAKIOS_HAS_HAPTIC_AW8624)) {
++		aw8624_thread(parameter, result);
++		return;
++	}
+ 	tlmm = ml_io_map(TLMM_PHYS, TLMM_SIZE);
+ 	say("haptic: level %u: %s\n", level, level == 1 ? "a look, reading only" : level == 2 ? "the reset released, registers read" :
+ 	    level == 3 ? "the chip configured and its waveforms loaded, nothing played" : level == 4 ? "one effect played" :
+@@ -1001,9 +1161,9 @@ hakios_haptic_init(void)
+ 	if (!PE_parse_boot_argn("haptic", &level, sizeof(level)) || level == 0) {
+ 		return;
+ 	}
+-	if (!hakios_board_has(HAKIOS_HAS_HAPTIC_AW86927)) {
++	if (!hakios_board_has(HAKIOS_HAS_HAPTIC_AW86927) && !hakios_board_has(HAKIOS_HAS_HAPTIC_AW8624)) {
+ 		/* every address below is one phone's: not on a board that does not say it is wired the same */
+-		say("haptic: disabled: this board's board.dts lists no \"haptic-aw86927\"\n");
++		say("haptic: disabled: this board's board.dts lists no \"haptic-aw86927\" or \"haptic-aw8624\"\n");
+ 		level = 0;
+ 		return;
+ 	}
+diff --git a/drivers/board/mdt.h b/drivers/board/mdt.h
+index 84987aa..9a70e58 100644
+--- a/drivers/board/mdt.h
++++ b/drivers/board/mdt.h
+@@ -94,9 +94,11 @@ mdt_header_whole(const uint8_t *header, uint32_t count, uint64_t size, uint32_t
+ 			seen++;
+ 		}
+ 	}
++	uint64_t hdr_end = MDT_ELF_HEADER + (uint64_t)MDT_SEGMENT * count;
+ 	*hashes = seen == 1 ? found.file_size : 0;
+-	return seen == 1 && found.file_size != 0 && found.offset == MDT_ELF_HEADER + (uint64_t)MDT_SEGMENT * count &&
+-	       MDT_ELF_HEADER + (uint64_t)MDT_SEGMENT * count + found.file_size == size;
++	return seen == 1 && found.file_size != 0 &&
++	       (found.offset == hdr_end || found.offset == ((hdr_end + 0xfff) & ~0xfffULL)) &&
++	       hdr_end + found.file_size == size;
+ }
+ 
+ #endif /* HAKIOS_MDT_H */
+diff --git a/drivers/board/mpss.c b/drivers/board/mpss.c
+index 715cb01..c0b2e59 100644
+--- a/drivers/board/mpss.c
++++ b/drivers/board/mpss.c
+@@ -1127,7 +1127,10 @@ root_file(const char *name, uint64_t *size)
+ 	}
+ 	snprintf(path, sizeof(path), "/fw/%s", name);
+ 	if (vnode_lookup(path, 0, &vnode, context) != 0) {
+-		return NULL;
++		snprintf(path, sizeof(path), "/private/var/fw/%s", name);
++		if (vnode_lookup(path, 0, &vnode, context) != 0) {
++			return NULL;
++		}
+ 	}
+ 	VATTR_INIT(&attributes);
+ 	VATTR_WANTED(&attributes, va_data_size);
+@@ -7051,7 +7054,8 @@ wait_for_image(void)
+ 		if (hakios_image_file("fw", "modem.mdt", &size, NULL) != NULL) {
+ 			return;
+ 		}
+-		if (rootvnode != NULLVP && vnode_lookup("/fw/modem.mdt", 0, &vnode, context) == 0) {
++		if (rootvnode != NULLVP && (vnode_lookup("/fw/modem.mdt", 0, &vnode, context) == 0 ||
++		    vnode_lookup("/private/var/fw/modem.mdt", 0, &vnode, context) == 0)) {
+ 			vnode_put(vnode);
+ 			return;
+ 		}
+diff --git a/drivers/board/sound.c b/drivers/board/sound.c
+index 6db2d56..eaa90b7 100644
+--- a/drivers/board/sound.c
++++ b/drivers/board/sound.c
+@@ -687,6 +687,16 @@ static bool
+ shared_get(unsigned user)
+ {
+ 	if (space_users == 0) {
++		if (apps_smmu.phys == 0) {
++			apps_smmu.phys = hakios_board()->smmu.apps;
++			if (apps_smmu.phys == 0) {
++				say("sound: the SoC file does not say where the SMMU is\n");
++				return false;
++			}
++			/* Standalone mic=3 did not run sound_init(): honor sound_pause (default 0). */
++			pause_ms = 0;
++			(void)PE_parse_boot_argn("sound_pause", &pause_ms, sizeof(pause_ms));
++		}
+ 		if (buffer == 0 && kmem_alloc(kernel_map, &buffer, SHARED_BYTES, KMA_KOBJECT | KMA_ZERO | KMA_DATA,
+ 		    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+ 			buffer = 0;
+@@ -1428,12 +1438,19 @@ sound_thread(__unused void *parameter, __unused wait_result_t result)
+ 		    "the port and a stream with a test tone, the amplifiers off" :
+ 		    "the port, a stream with a test tone, and the amplifiers", seconds);
+ 	}
+-	if (level >= 3) {
+-		acf = hakios_adsp_fw_file("aw882xx_acf.bin", &acf_size);
+-		if (acf == NULL) {
+-			say("sound: no aw882xx_acf.bin in fw/ of the small image nor /fw of the root: put the phone's "
+-			    "/vendor/firmware/aw882xx_acf.bin into firmware/BOARD/fw/ (iOS 26/27) or fw-audio/ (16.5)\n");
+-			goto out;
++	if (level == 3 || level >= 4) {
++		if (hakios_board_has(HAKIOS_HAS_SPEAKER_TFA9873)) {
++			acf = hakios_adsp_fw_file("tfa98xx.cnt", &acf_size);
++			if (acf == NULL) {
++				say("sound: tfa98xx.cnt absent; continuing with built-in TFA9873N1B init table\n");
++			}
++		} else {
++			acf = hakios_adsp_fw_file("aw882xx_acf.bin", &acf_size);
++			if (acf == NULL) {
++				say("sound: no aw882xx_acf.bin in fw/ of the small image nor /fw of the root: put the phone's "
++				    "/vendor/firmware/aw882xx_acf.bin into firmware/BOARD/fw/ (iOS 26/27) or fw-audio/ (16.5)\n");
++				goto out;
++			}
+ 		}
+ 	}
+ 	if (level >= 2) {
+@@ -1537,9 +1554,9 @@ hakios_sound_dsp_up(void)
+ 	if (!PE_parse_boot_argn("sound", &level, sizeof(level)) || level == 0) {
+ 		return;
+ 	}
+-	if (!hakios_board_has(HAKIOS_HAS_SPEAKER_AW88261)) {
++	if (!hakios_board_has(HAKIOS_HAS_SPEAKER_AW88261) && !hakios_board_has(HAKIOS_HAS_SPEAKER_TFA9873)) {
+ 		/* what the DSP is told here is for those amplifiers and their wiring */
+-		say("sound: disabled: this board's board.dts lists no \"speaker-aw88261\"\n");
++		say("sound: disabled: this board's board.dts lists no \"speaker-aw88261\" or \"speaker-tfa9873\"\n");
+ 		level = 0;
+ 		return;
+ 	}
+diff --git a/drivers/board/speaker.c b/drivers/board/speaker.c
+index fcb2201..a9d7f64 100644
+--- a/drivers/board/speaker.c
++++ b/drivers/board/speaker.c
+@@ -529,6 +529,38 @@ acf_profiles(const uint8_t *acf, uint64_t size)
+  * stopped only once 0x04 reads back with both power-down bits set; until then it is a power-down still to
+  * be done, which hakios_speaker_stop() and hakios_speaker_quiesce() try again.
+  */
++/* ---- NXP TFA9873N1B stereo smart amplifier backend constants (Xiaomi 11 Lite 5G NE / lisa) ------ */
++
++#define TFA9873_REG_SYS_CTRL0   0x00
++#define TFA9873_REG_SYS_CTRL1   0x01
++#define TFA9873_REG_SYS_CTRL2   0x02
++#define TFA9873_REG_REV         0x03
++#define TFA9873_REG_CLK_CTRL    0x04
++#define TFA9873_REG_KEY1        0x0f
++#define TFA9873_REG_STATUS0     0x10
++#define TFA9873_REG_STATUS1     0x11
++#define TFA9873_REG_STATUS3     0x13
++#define TFA9873_REG_TDM_CFG0    0x20
++#define TFA9873_REG_AMP_CTRL    0x52
++#define TFA9873_REG_KEY2        0xa0
++#define TFA9873_REG_MTP_KEY_SRC 0xfb
++
++#define TFA9873_PWDN            (1u << 0)
++#define TFA9873_AMPE            (1u << 3)
++#define TFA9873_DCA             (1u << 4)
++#define TFA9873_SBSL            (1u << 5)
++#define TFA9873_MANSCONF        (1u << 9)
++#define TFA9873_STATUS0_PLLS    (1u << 1)
++#define TFA9873_STATUS0_CLKS    (1u << 6)
++#define TFA9873_STATUS1_PLLS    (1u << 6)
++#define TFA9873_STATUS3_MUTE    (1u << 14)
++
++static bool
++is_tfa9873(void)
++{
++	return hakios_board_has(HAKIOS_HAS_SPEAKER_TFA9873);
++}
++
+ static bool
+ power_down_one(struct amplifier *a)
+ {
+@@ -537,6 +569,15 @@ power_down_one(struct amplifier *a)
+ 
+ 	a->down_pending = true;
+ 	a->down_tries++;
++	if (is_tfa9873()) {
++		if (!register_write(a->address, TFA9873_REG_SYS_CTRL0, TFA9873_PWDN)) {
++			return false;
++		}
++		a->down_pending = false;
++		a->down_tries = 0;
++		a->started = false;
++		return true;
++	}
+ 	if (!register_read(a->address, AW_SYSCTRL, &value)) {
+ 		value = a->sysctrl;
+ 	}
+@@ -686,11 +727,304 @@ faulty(struct amplifier *a, uint16_t *status)
+ 	return (*status & SYSST_FAULTS) != 0;
+ }
+ 
++/* ---- NXP TFA9873N1B stereo smart amplifier backend (Xiaomi 11 Lite 5G NE / lisa) ---------------- */
++
++static bool
++tfa9873_write_checked(struct amplifier *a, uint8_t reg, uint16_t val)
++{
++	if (!register_write(a->address, reg, val)) {
++		say("speaker: tfa9873 %s: 0x%02x <- 0x%04x failed\n", a->where, reg, val);
++		return false;
++	}
++	return true;
++}
++
++static bool
++tfa9873_update_bits(struct amplifier *a, uint8_t reg, uint16_t mask, uint16_t val)
++{
++	uint16_t cur = 0, next;
++
++	if (!register_read(a->address, reg, &cur)) {
++		say("speaker: tfa9873 %s: read 0x%02x failed\n", a->where, reg);
++		return false;
++	}
++	next = (uint16_t)((cur & ~mask) | (val & mask));
++	if (next == cur) {
++		return true;
++	}
++	if (!tfa9873_write_checked(a, reg, next)) {
++		return false;
++	}
++	return true;
++}
++
++static void
++tfa9873_dump_regs(struct amplifier *a, const char *when)
++{
++	uint16_t r00 = 0, r02 = 0, r04 = 0, r10 = 0, r11 = 0, r12 = 0, r13 = 0, r14 = 0, r15 = 0;
++	uint16_t r20 = 0, r21 = 0, r22 = 0, r23 = 0, r26 = 0, r27 = 0, r52 = 0;
++
++	(void)register_read(a->address, 0x00, &r00);
++	(void)register_read(a->address, 0x02, &r02);
++	(void)register_read(a->address, 0x04, &r04);
++	(void)register_read(a->address, 0x10, &r10);
++	(void)register_read(a->address, 0x11, &r11);
++	(void)register_read(a->address, 0x12, &r12);
++	(void)register_read(a->address, 0x13, &r13);
++	(void)register_read(a->address, 0x14, &r14);
++	(void)register_read(a->address, 0x15, &r15);
++	(void)register_read(a->address, 0x20, &r20);
++	(void)register_read(a->address, 0x21, &r21);
++	(void)register_read(a->address, 0x22, &r22);
++	(void)register_read(a->address, 0x23, &r23);
++	(void)register_read(a->address, 0x26, &r26);
++	(void)register_read(a->address, 0x27, &r27);
++	(void)register_read(a->address, 0x52, &r52);
++	say("speaker: tfa9873 %s [%s]: 00=%04x 02=%04x 04=%04x s=%04x,%04x,%04x,%04x,%04x,%04x tdm=%04x,%04x,%04x,%04x,%04x,%04x 52=%04x\n",
++	    a->where, when, r00, r02, r04, r10, r11, r12, r13, r14, r15, r20, r21, r22, r23, r26, r27, r52);
++}
++
++static bool
++tfa9873_unlock_and_init(struct amplifier *a, uint16_t rev)
++{
++	uint16_t fb = 0;
++	static const struct { uint8_t reg; uint16_t mask, val; } cnt_common[] = {
++		{ 0x20, 0xf81e, 0x4002 }, /* 48 kHz (TDMFS=8), 2 slots (TDMNS=1) -> 64 BCLK = 3.072 MHz */
++		{ 0x21, 0x01f0, 0x01f0 }, /* 32-bit TDM slot */
++		{ 0x22, 0x007c, 0x007c }, /* 32-bit TDM sample */
++		{ 0x23, 0x001b, 0x000b },
++		{ 0x04, 0x0003, 0x0001 },
++		{ 0x68, 0x007f, 0x004b },
++		{ 0x02, 0x07ff, 0x0009 },
++		{ 0x74, 0x41f0, 0x00a0 },
++		{ 0x6f, 0x0020, 0x0000 },
++		{ 0x85, 0x0002, 0x0000 },
++		{ 0x54, 0x0c00, 0x0c00 },
++		{ 0x73, 0x0180, 0x0180 },
++		{ 0xf9, 0x0002, 0x0002 },
++		{ 0x75, 0x1f00, 0x0d00 },
++		{ 0x76, 0x7e00, 0x5c00 },
++		{ 0x70, 0x800f, 0x0009 },
++		{ 0x71, 0x3000, 0x1000 },
++		/* stereo profile */
++		{ 0x64, 0xc000, 0x0000 },
++		{ 0x62, 0xc000, 0x0000 },
++	};
++
++	if (!tfa9873_write_checked(a, TFA9873_REG_KEY1, 0x5a6b)) {
++		return false;
++	}
++	if (!register_read(a->address, TFA9873_REG_MTP_KEY_SRC, &fb)) {
++		return false;
++	}
++	if (!tfa9873_write_checked(a, TFA9873_REG_KEY2, (uint16_t)(fb ^ 0x005a))) {
++		return false;
++	}
++	tfa9873_dump_regs(a, "reset");
++	/* NXP tfa_init.c tfa9873_specific() register tables */
++	if (rev == 0x0a73) {
++		static const uint16_t init_0a73[][2] = {
++			{ 0x02, 0x0628 }, { 0x4c, 0x00e9 }, { 0x52, 0x17d0 }, { 0x56, 0x0011 },
++			{ 0x58, 0x0200 }, { 0x59, 0x0001 }, { 0x5f, 0x0180 }, { 0x61, 0x0183 },
++			{ 0x63, 0x055a }, { 0x65, 0x0542 }, { 0x6f, 0x00a3 }, { 0x70, 0xa3fb },
++			{ 0x71, 0x007e }, { 0x83, 0x009a }, { 0x84, 0x0211 }, { 0x85, 0x0382 },
++			{ 0x8c, 0x0210 }, { 0xd5, 0x0000 },
++		};
++		for (unsigned k = 0; k < sizeof(init_0a73) / sizeof(init_0a73[0]); k++) {
++			if (!tfa9873_write_checked(a, (uint8_t)init_0a73[k][0], init_0a73[k][1])) {
++				return false;
++			}
++		}
++	} else if (rev == 0x0b73) {
++		static const uint16_t init_0b73[][2] = {
++			{ 0x02, 0x0628 }, { 0x61, 0x0183 }, { 0x63, 0x005a }, { 0x6f, 0x0083 },
++			{ 0x70, 0xa3fb }, { 0x73, 0x0187 }, { 0x83, 0x009a }, { 0x85, 0x0380 },
++			{ 0xd5, 0x004d },
++		};
++		for (unsigned k = 0; k < sizeof(init_0b73) / sizeof(init_0b73[0]); k++) {
++			if (!tfa9873_write_checked(a, (uint8_t)init_0b73[k][0], init_0b73[k][1])) {
++				return false;
++			}
++		}
++	}
++	/* Apply Xiaomi lisa tfa98xx.cnt bitfields (32-bit TDM, clock, stereo profile). */
++	for (unsigned k = 0; k < sizeof(cnt_common) / sizeof(cnt_common[0]); k++) {
++		(void)tfa9873_update_bits(a, cnt_common[k].reg, cnt_common[k].mask, cnt_common[k].val);
++	}
++	if (a->address == 0x34) {
++		(void)tfa9873_update_bits(a, 0x01, 0x0003, 0x0002);
++		(void)tfa9873_update_bits(a, 0x26, 0xf0ff, 0x0020);
++		(void)tfa9873_update_bits(a, 0x27, 0x000f, 0x0001);
++		(void)tfa9873_update_bits(a, 0x5f, 0x03c0, 0x0000);
++	} else {
++		(void)tfa9873_update_bits(a, 0x26, 0xf0ff, 0x1001);
++		(void)tfa9873_update_bits(a, 0x27, 0x000f, 0x0000);
++		(void)tfa9873_update_bits(a, 0x5f, 0x03c0, 0x0180);
++	}
++	/* Preserve reset bits (0x4200) in SYS_CTRL0; leave CLK_CTRL[8] as reset/cnt left it. */
++	(void)tfa9873_update_bits(a, TFA9873_REG_TDM_CFG0, 0x0001, 0x0001);
++	(void)tfa9873_update_bits(a, TFA9873_REG_SYS_CTRL0, TFA9873_PWDN | TFA9873_AMPE | TFA9873_DCA, TFA9873_DCA | TFA9873_PWDN);
++	tfa9873_dump_regs(a, "init");
++	return true;
++}
++
++static bool
++tfa9873_prepare(void)
++{
++	const struct hakios_board *b = hakios_board();
++
++	/* lisa-pinctrl.dtsi: smartpa_enable_active (GPIO 2/6) and spk_sw_active (GPIO 101) are output-low.
++	 * Pulse reset high briefly to ensure a clean reset, then drive low to take TFA9873 out of reset. */
++	if (b->speaker.switch_pin >= 0) {
++		gpio_output((unsigned)b->speaker.switch_pin, false, PULL_DOWN, 2);
++	}
++	for (unsigned i = 0; i < 2; i++) {
++		if (b->speaker.reset[i] >= 0) {
++			gpio_output((unsigned)b->speaker.reset[i], true, PULL_DOWN, 2);
++		}
++	}
++	wait_ms(2);
++	for (unsigned i = 0; i < 2; i++) {
++		if (b->speaker.reset[i] >= 0) {
++			gpio_output((unsigned)b->speaker.reset[i], false, PULL_DOWN, 2);
++		}
++	}
++	wait_ms(5);
++	for (unsigned i = 0; i < 2; i++) {
++		struct amplifier *a = &amplifiers[i];
++		uint16_t rev = 0;
++
++		if (!register_read(a->address, TFA9873_REG_REV, &rev)) {
++			say("speaker: tfa9873: nobody at I2C %#x\n", a->address);
++			return false;
++		}
++		say("speaker: tfa9873 %s (%#x): rev 0x%04x\n", a->where, a->address, rev);
++		if ((rev & 0xff) != 0x73) {
++			say("speaker: tfa9873: unexpected rev 0x%04x at %#x\n", rev, a->address);
++			return false;
++		}
++		if (!tfa9873_unlock_and_init(a, rev)) {
++			return false;
++		}
++		a->prepared = true;
++		a->volume_at = 0;
++		a->volume = VOLUME_LOWEST;
++	}
++	say("speaker: BOTH TFA9873N1B AMPLIFIERS CONFIGURED (powered down, awaiting TDM clock)\n");
++	return true;
++}
++
++static bool
++tfa9873_start(void)
++{
++	uint32_t nolock_ok = 0;
++
++	if (broken || !amplifiers[0].prepared || !amplifiers[1].prepared) {
++		return false;
++	}
++	(void)PE_parse_boot_argn("tfa_nolock_ok", &nolock_ok, sizeof(nolock_ok));
++	for (unsigned i = 0; i < 2; i++) {
++		struct amplifier *a = &amplifiers[i];
++		uint16_t s0 = 0, s1 = 0, s3 = 0;
++		unsigned tries;
++
++		a->started = true;
++		if (!tfa9873_update_bits(a, TFA9873_REG_SYS_CTRL0,
++		    TFA9873_PWDN | TFA9873_AMPE | TFA9873_DCA | TFA9873_SBSL | TFA9873_MANSCONF,
++		    TFA9873_AMPE | TFA9873_DCA | TFA9873_SBSL | TFA9873_MANSCONF)) {
++			return false;
++		}
++		wait_ms(5);
++		for (tries = 0; tries < STATUS_TRIES; tries++) {
++			if (!register_read(a->address, TFA9873_REG_STATUS0, &s0) ||
++			    !register_read(a->address, TFA9873_REG_STATUS1, &s1)) {
++				return false;
++			}
++			if ((s0 & TFA9873_STATUS0_CLKS) && ((s0 & TFA9873_STATUS0_PLLS) || (s1 & TFA9873_STATUS1_PLLS))) {
++				break;
++			}
++			wait_ms(2);
++		}
++		say("speaker: tfa9873 %s: status0 0x%04x status1 0x%04x (%s)\n", a->where, s0, s1,
++		    tries < STATUS_TRIES ? "CLKS+PLLS locked" : (nolock_ok ? "mask mismatch ignored by tfa_nolock_ok=1" : "clock/PLL not locked"));
++		tfa9873_dump_regs(a, tries < STATUS_TRIES ? "locked" : "nolock");
++		if (tries == STATUS_TRIES && !nolock_ok) {
++			/* Keep checking both chips in logs before returning false if neither locks. */
++			(void)tfa9873_update_bits(a, TFA9873_REG_SYS_CTRL0, TFA9873_PWDN | TFA9873_AMPE, TFA9873_PWDN);
++			a->started = false;
++			if (i == 0) {
++				continue;
++			}
++			return false;
++		}
++		if (register_read(a->address, TFA9873_REG_STATUS3, &s3)) {
++			if (s3 & TFA9873_STATUS3_MUTE) {
++				(void)tfa9873_write_checked(a, TFA9873_REG_STATUS3, (uint16_t)(s3 & ~TFA9873_STATUS3_MUTE));
++			}
++		}
++		/* Clear MUTE/PDN bitfields if needed and log status after unmute. */
++		tfa9873_dump_regs(a, "running");
++		say("speaker: TFA9873N1B %s RUNNING\n", a->where);
++	}
++	return true;
++}
++
++static bool
++tfa9873_volume(uint32_t below)
++{
++	uint16_t amp_reg, gain_code;
++	uint32_t keep_52 = 0;
++
++	if (PE_parse_boot_argn("tfa_keep_52", &keep_52, sizeof(keep_52)) && keep_52 != 0) {
++		say("speaker: tfa9873: keeping factory 0x52 (tfa_keep_52=1)\n");
++		for (unsigned i = 0; i < 2; i++) {
++			amplifiers[i].volume = (uint16_t)below;
++		}
++		return true;
++	}
++	/* Map attenuation `below` (eighths of a dB) conservatively into TFA9873 AMPGAIN (0x52[12:5]). */
++	uint32_t max_gain = 0x80;
++	uint32_t drop = below / 2;
++
++	gain_code = (uint16_t)(drop >= max_gain ? 0 : max_gain - drop);
++	for (unsigned i = 0; i < 2; i++) {
++		struct amplifier *a = &amplifiers[i];
++
++		if (!a->started || !register_read(a->address, TFA9873_REG_AMP_CTRL, &amp_reg)) {
++			return false;
++		}
++		amp_reg = (uint16_t)((amp_reg & ~(0xffu << 5)) | ((gain_code & 0xffu) << 5));
++		if (!tfa9873_write_checked(a, TFA9873_REG_AMP_CTRL, amp_reg)) {
++			return false;
++		}
++		a->volume = (uint16_t)below;
++	}
++	return true;
++}
++
++static void
++tfa9873_stop(void)
++{
++	for (unsigned i = 0; i < 2; i++) {
++		struct amplifier *a = &amplifiers[i];
++		uint16_t s3 = 0;
++
++		if (!a->started) {
++			continue;
++		}
++		if (register_read(a->address, TFA9873_REG_STATUS3, &s3)) {
++			(void)register_write(a->address, TFA9873_REG_STATUS3, (uint16_t)(s3 | TFA9873_STATUS3_MUTE));
++		}
++		(void)tfa9873_update_bits(a, TFA9873_REG_SYS_CTRL0, TFA9873_PWDN | TFA9873_AMPE, TFA9873_PWDN);
++		a->started = false;
++	}
++}
++
+ bool
+ hakios_speaker_prepare(const uint8_t *acf, uint64_t size)
+ {
+-	if (!hakios_board_has(HAKIOS_HAS_SPEAKER_AW88261) || hakios_board()->pins.tlmm == 0) {
+-		say("speaker: not on this board: its board.dts lists no \"speaker-aw88261\", or its SoC file has no pins { }\n");
++	if (!hakios_board_has(HAKIOS_HAS_SPEAKER_AW88261) && !is_tfa9873()) {
++		say("speaker: not on this board: its board.dts lists no \"speaker-aw88261\" or \"speaker-tfa9873\"\n");
+ 		return false;
+ 	}
+ 	if (!wired()) {
+@@ -701,6 +1035,12 @@ hakios_speaker_prepare(const uint8_t *acf, uint64_t size)
+ 		tlmm = ml_io_map(TLMM_PHYS, TLMM_SIZE);
+ 	}
+ 	broken = false;
++	if (is_tfa9873()) {
++		(void)acf;
++		(void)size;
++		show_pins();
++		return tfa9873_prepare();
++	}
+ 	say("speaker: the amplifiers are prepared as Android's driver prepares them; the I2C pins as found:\n");
+ 	show_pins();
+ 	if (!acf_profiles(acf, size)) {
+@@ -787,6 +1127,9 @@ hakios_speaker_prepare(const uint8_t *acf, uint64_t size)
+ bool
+ hakios_speaker_start(void)
+ {
++	if (is_tfa9873()) {
++		return tfa9873_start();
++	}
+ 	/*
+ 	 * Both prepared, before either is started. A preparing that stopped at the second (another chip there, its fuses
+ 	 * not read) leaves the first prepared and not broken: asked to start, the first would be powered up and unmuted,
+@@ -869,6 +1212,11 @@ hakios_speaker_volume(uint32_t below, uint32_t step_ms)
+ {
+ 	uint16_t status;
+ 
++	if (is_tfa9873()) {
++		(void)step_ms;
++		return tfa9873_volume(below);
++	}
++
+ 	for (unsigned i = 0; i < 2; i++) {
+ 		struct amplifier *a = &amplifiers[i];
+ 		uint32_t target = below > VOLUME_LOWEST ? VOLUME_LOWEST : a->volume_at + below;
+@@ -922,6 +1270,9 @@ hakios_speaker_volume(uint32_t below, uint32_t step_ms)
+ bool
+ hakios_speaker_healthy(void)
+ {
++	if (is_tfa9873()) {
++		return !broken && amplifiers[0].started && amplifiers[1].started;
++	}
+ 	for (unsigned i = 0; i < 2; i++) {
+ 		struct amplifier *a = &amplifiers[i];
+ 		uint16_t status;
+@@ -968,6 +1319,11 @@ hakios_speaker_monitor(bool tell)
+ {
+ 	uint32_t wanted = 0;
+ 
++	if (is_tfa9873()) {
++		(void)tell;
++		return 0;
++	}
++
+ 	for (unsigned i = 0; i < 2; i++) {
+ 		struct amplifier *a = &amplifiers[i];
+ 		uint16_t vbat = 0, temp = 0, pvdd = 0, isn = 0, vsn = 0;
+@@ -1012,6 +1368,10 @@ hakios_speaker_monitor(bool tell)
+ void
+ hakios_speaker_stop(void)
+ {
++	if (is_tfa9873()) {
++		tfa9873_stop();
++		return;
++	}
+ 	if (broken) {
+ 		power_down_again();     /* (already powered down, but for one that was not read back so) */
+ 		return;
+@@ -1086,6 +1446,25 @@ show_amplifiers(void)
+ 	for (unsigned i = 0; i < 2; i++) {
+ 		uint16_t id = 0, value = 0;
+ 
++		if (is_tfa9873()) {
++			const struct hakios_board *b = hakios_board();
++
++			if (i == 0 && b->speaker.switch_pin >= 0) {
++				gpio_output((unsigned)b->speaker.switch_pin, false, PULL_DOWN, 2);
++			}
++			if (b->speaker.reset[i] >= 0) {
++				gpio_output((unsigned)b->speaker.reset[i], true, PULL_DOWN, 2);
++				wait_ms(2);
++				gpio_output((unsigned)b->speaker.reset[i], false, PULL_DOWN, 2);
++				wait_ms(5);
++			}
++			if (!register_read(amplifiers[i].address, TFA9873_REG_REV, &id)) {
++				say("speaker: tfa9873: nobody at I2C address %#x\n", amplifiers[i].address);
++				continue;
++			}
++			say("speaker: tfa9873 %s is there: rev 0x%04x\n", amplifiers[i].where, id);
++			continue;
++		}
+ 		if (!register_read(amplifiers[i].address, AW_ID, &id)) {
+ 			say("speaker: nobody at I2C address %#x: not powered, or not there\n", amplifiers[i].address);
+ 			continue;
+@@ -1165,9 +1544,9 @@ hakios_speaker_init(void)
+ 	if (!PE_parse_boot_argn("speaker_probe", &probe_level, sizeof(probe_level)) || probe_level == 0) {
+ 		return;
+ 	}
+-	if (!hakios_board_has(HAKIOS_HAS_SPEAKER_AW88261)) {
++	if (!hakios_board_has(HAKIOS_HAS_SPEAKER_AW88261) && !is_tfa9873()) {
+ 		/* every address below is one phone's: not on a board that does not say it is wired the same */
+-		say("speaker: disabled: this board's board.dts lists no \"speaker-aw88261\"\n");
++		say("speaker: disabled: this board's board.dts lists no \"speaker-aw88261\" or \"speaker-tfa9873\"\n");
+ 		probe_level = 0;
+ 		return;
+ 	}
+diff --git a/drivers/board/ufs.c b/drivers/board/ufs.c
+index efb5d3b..942c074 100644
+--- a/drivers/board/ufs.c
++++ b/drivers/board/ufs.c
+@@ -87,7 +87,7 @@
+  * into that window and nowhere else (ufshc_set_write_window), or, when that driver is not in, through the loader as
+  * /dev/rufs_darwin's do.
+  */
+-#define UFS_VAR_FIRST      3145728ULL
++#define UFS_VAR_FIRST      ((UFS_OWN && hakios_board()->storage.write_first > 3145728ULL) ? hakios_board()->storage.write_first : 3145728ULL)
+ 
+ /* iokit/Kernel/BoardMedia.cpp: an IOMedia "disk0" of BYTES */
+ extern int hakios_media_publish(const char *bsd_name, uint64_t bytes, uint32_t block_size, int major, int minor);
+@@ -2079,22 +2079,31 @@ hakios_ufs_init(void)
+ 	check = 0;
+ 	if (PE_parse_boot_argn("ufs_write", &check, sizeof(check)) && check == 1) {
+ 		uint32_t offered = ufs_page->write_part_plus_one;
++		uint32_t native_req = 0;
++		bool native_direct = false;
+ 
++		(void)PE_parse_boot_argn("ufs_native", &native_req, sizeof(native_req));
+ 		if (!UFS_OWN) {
+ 			printf("ufs: nothing takes writes: this board's file does not say which partition is the port's own (storage { })\n");
+ 			offered = 0;
++		} else if (offered == 0 && native_req == 1) {
++			/* Resident U-Boot loader does not populate write_part_plus_one; native ufshc enforces
++			 * the hardware write window [first + UFS_VAR_FIRST, first + blocks) directly. */
++			native_direct = true;
+ 		} else if (offered == 0 || offered > ufs_parts || ufs_page->write_first != UFS_WRITE_FIRST) {
+ 			printf("ufs: the loader offers no partition to write into (ufs_write=1 on its command "
+ 			    "line too, and a loader that knows about writes, built with the same board file)\n");
+ 			offered = 0;
+ 		}
+-		for (uint32_t i = 0; offered != 0 && i < ufs_parts; i++) {
++		for (uint32_t i = 0; (offered != 0 || native_direct) && i < ufs_parts; i++) {
+ 			const char *why = NULL;
++			bool name_ok = (strncmp((const char *)ufs_page->part[i].name, "darwin", 7) == 0) ||
++			    (native_direct && strncmp((const char *)ufs_page->part[i].name, "win", 4) == 0);
+ 
+-			if (strncmp((const char *)ufs_page->part[i].name, "darwin", 7) != 0) {
++			if (!name_ok) {
+ 				continue;
+ 			}
+-			if (i != offered - 1) {
++			if (!native_direct && i != offered - 1) {
+ 				why = "the loader offers another partition";
+ 			} else if (ufs_page->part[i].flags & BLOCK_PART_UNIT) {
+ 				why = "it is a whole logical unit, not the partition";
+@@ -2111,17 +2120,17 @@ hakios_ufs_init(void)
+ 				why = "its blocks are not 4096 bytes";
+ 			}
+ 			if (why != NULL) {
+-				printf("ufs: darwin: no write will be asked for: %s\n", why);
++				printf("ufs: %s: no write will be asked for: %s\n", (const char *)ufs_page->part[i].name, why);
+ 				continue;
+ 			}
+ 			ufs_write_part = (int)i;
+ 		}
+ 		if (ufs_write_part >= 0) {
+-			printf("ufs: /dev/rufs_darwin takes writes, whole blocks from %llu on (%llu MB of it); "
+-			    "everything else of the storage is read only\n", UFS_WRITE_FIRST,
+-			    (UFS_DARWIN_BLOCKS - UFS_WRITE_FIRST) * 4096 >> 20);
++			printf("ufs: /dev/rufs_%s takes writes, whole blocks from %llu on (%llu MB of it); "
++			    "everything else of the storage is read only\n", (const char *)ufs_page->part[ufs_write_part].name,
++			    UFS_WRITE_FIRST, (UFS_DARWIN_BLOCKS - UFS_WRITE_FIRST) * 4096 >> 20);
+ 		} else {
+-			printf("ufs: nothing takes writes: darwin is not among the partitions\n");
++			printf("ufs: nothing takes writes: darwin/win is not among the partitions\n");
+ 		}
+ 	}
+ 
+diff --git a/drivers/iokit/MiniIOMobileFramebuffer.cpp b/drivers/iokit/MiniIOMobileFramebuffer.cpp
+index 0a76016..237ac08 100644
+--- a/drivers/iokit/MiniIOMobileFramebuffer.cpp
++++ b/drivers/iokit/MiniIOMobileFramebuffer.cpp
+@@ -300,8 +300,12 @@ micros(uint64_t absolute)
+ static inline uint32_t
+ refreshHz(void)
+ {
+-	return gRefreshHz >= 1 && gRefreshHz <= 240 ? gRefreshHz : kFBRefreshHz;
++	uint32_t hz = __atomic_load_n(&gRefreshHz, __ATOMIC_RELAXED);
++	return hz >= 1 && hz <= 240 ? hz : kFBRefreshHz;
+ }
++
++class IOMobileFramebuffer;
++static IOMobileFramebuffer * gPrimaryFB;
+ static inline uint32_t
+ recStep(void)
+ {
+@@ -820,8 +824,8 @@ IOMobileFramebuffer::publishModes(void)
+ 	setNumber(timing, "AspectRatio", 13);
+ 	setNumber(timing, "PreciseAspectRatio", (uint64_t) fWidth * 65536 / fHeight);
+ 	setNumber(timing, "ValidPixelEncodings", 1);
+-	setNumber(timing, "MinimumVariableRefreshRate", 0);
+-	setNumber(timing, "MaximumVariableRefreshRate", 0);
++	setNumber(timing, "MinimumVariableRefreshRate", hz > 60 ? 60 : 0);
++	setNumber(timing, "MaximumVariableRefreshRate", hz > 60 ? hz : 0);
+ 	timing->setObject("IsPreferred", kOSBooleanTrue);
+ 	timing->setObject("IsVirtual", kOSBooleanFalse);
+ 	timing->setObject("IsOverscanned", kOSBooleanFalse);
+@@ -850,7 +854,7 @@ IOMobileFramebuffer::publishModes(void)
+ 	setProperty("DisplayAttributes", attributes);
+ 	nanoseconds_to_absolutetime(NSEC_PER_SEC / hz, &frameTicks);
+ 	setNumber(refresh, "displayMinRefreshInterval", (1ULL << 32) / hz);
+-	setNumber(refresh, "displayMaxRefreshInterval", (1ULL << 32) / hz);
++	setNumber(refresh, "displayMaxRefreshInterval", (1ULL << 32) / (hz > 60 ? 60 : hz));
+ 	setNumber(refresh, "displayMinRefreshIntervalMachTime", frameTicks);
+ 	setNumber(refresh, "displayMaxRefreshIntervalMachTime", frameTicks);
+ 	setNumber(refresh, "displayRefreshStep", 0);
+@@ -1020,6 +1024,7 @@ IOMobileFramebuffer::start(IOService * provider)
+ 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
+ 	/* for who draws with the GPU (userland/src/eagl.c): a frame need not be waited for before it is handed over */
+ 	setProperty("HakiosWaitsForGPU", kOSBooleanTrue);
++	gPrimaryFB = this;
+ 	publishModes();
+ 	setName("disp0");
+ 	startReporting();
+@@ -1027,6 +1032,15 @@ IOMobileFramebuffer::start(IOService * provider)
+ 	return true;
+ }
+ 
++extern "C" void
++hakios_fb_set_hz(uint32_t hz)
++{
++	if (hz < 1 || hz > 240) {
++		return;
++	}
++	__atomic_store_n(&gRefreshHz, hz, __ATOMIC_RELAXED);
++}
++
+ /* Keep a small copy of the frame that is about to be shown (the surface is the whole screen). */
+ 
+ /* physical memory outside the kernel's (registers, the firmware's reservation) mapped for good, its address or NULL */
+diff --git a/tools/boards.py b/tools/boards.py
+index fafdd48..3a73b41 100755
+--- a/tools/boards.py
++++ b/tools/boards.py
+@@ -123,7 +123,7 @@ SUPPLY = re.compile(r'ldo([1-7]) (\d{3,4})mV|gpio(\d{1,3}) (\d{3,4})mV (\d{1,4})
+ # the supply a lens motor may need switched on: an RPMh regulator by its name in the command database, at a voltage
+ FOCUS_SUPPLY = re.compile(r'([a-z]{3,4}[a-z]?[0-9]{1,2}) (\d{3,4})mV')
+ # the sensor chips the camera driver knows (board/camera.c, chips[]: their registers, colour order and gains)
+-CAMERA_CHIPS = ('OV02B10', 'S5KHM2SD', 'OV16A1Q', 'S5K4H7')
++CAMERA_CHIPS = ('OV02B10', 'S5KHM2SD', 'OV16A1Q', 'S5K4H7', 'S5KGW3', 'S5K3T2', 'IMX355', 'S5K5E9')
+ CAMERA_SENSOR = {'name': (str, True), 'chip': (CAMERA_CHIPS, True), 'cci': ([int], True), 'pins': ([int], True),
+                  'reset': (int, True), 'mclk': (int, True), 'mclk_pin': (int, True), 'csiphy': (int, True),
+                  'vana': (SUPPLY, False), 'vdig': (SUPPLY, False), 'vio': (SUPPLY, False),
+@@ -156,7 +156,8 @@ BOARD_SCHEMA = {
+                   'firmware': (str, False), 'rampatch': (str, False), 'nvm': (str, False)},
+     'bt_wcn6750': {'serial_engine': (int, True), 'wrapper': (int, True)},
+     'speaker': {'sda': (int, True), 'scl': (int, True), 'addresses': ([int], True), 'interrupts': ([int], True),
+-                'sound_pins': ([int], True), 'sound_function': (int, True), 'tdm': (int, False)},
++                'sound_pins': ([int], True), 'sound_function': (int, True), 'tdm': (int, False),
++                'resets': ([int], False), 'switch_pin': (int, False)},
+     'buttons': {'pon': (int, True), 'volume_up': (int, True), 'pon_name': (str, False), 'volume_up_name': (str, False)},
+     'rtc': {'peripheral': (int, True), 'name': (str, False)},
+     'adsp': {'firmware': (str, True), 'memory': (int, True), 'memory_size': (int, True),
+@@ -193,12 +194,14 @@ FEATURE_NEEDS = {'bluetooth-wcn-uart': ('pins', 'clocks', 'rpmh', 'spmi'), 'virt
+                  # for a part's supply, and give a device its addresses in the SMMU
+                  'touch-goodix': ('pins', 'clocks', 'rpmh'), 'touch-ft3658u': ('pins', 'clocks', 'rpmh'),
+                  'touch-ft5x06': ('pins',),      # (and rpmh, if its touch_i2c names a supply: feature_needs())
+-                 'speaker-aw88261': ('pins', 'clocks', 'rpmh', 'smmu'), 'haptic-aw86927': ('pins',),
++                 'speaker-aw88261': ('pins', 'clocks', 'rpmh', 'smmu'),
++                 'speaker-tfa9873': ('pins', 'clocks', 'rpmh', 'smmu'),
++                 'haptic-aw86927': ('pins',), 'haptic-aw8624': ('pins',),
+                  'imu-lsm6dso': ('pins',), 'imu-bmi160': ('pins',),
+                  'adsp': ('rpmh', 'ipc'), 'wifi-wcn6750': ('rpmh', 'pins', 'spmi', 'ipc', 'smmu'), 'mic-wcd938x': ('pins', 'lpass'),
+                  'bluetooth-wcn6750': ('pins', 'clocks', 'rpmh')}
+ # ... and the stream of the SMMU that a part's DMA comes in on: [stream ID, mask], from the device tree's iommus
+-STREAM_OF = {'speaker-aw88261': 'audio_stream', 'wifi-wcn6750': 'wifi_stream', 'camera-sm7325': 'camera_stream'}
++STREAM_OF = {'speaker-aw88261': 'audio_stream', 'speaker-tfa9873': 'audio_stream', 'wifi-wcn6750': 'wifi_stream', 'camera-sm7325': 'camera_stream'}
+ WRITES_TO_PMIC = ('bluetooth-wcn-uart', 'torch-pm8350c', 'camera-sm7325')    # ... these through the arbiter's channels as well
+ # The boot arguments that start a feature's driver, as a porter is to try them: the level that only looks
+ # first where there is one. (Documentation/boot-args.md has every argument; a test holds these names to it.)
+@@ -217,7 +220,9 @@ FEATURE_BOOTARGS = {
+     'touch-ft3658u': 'touchscreen=1',
+     'touch-ft5x06': 'touchscreen=-1 looks; touchscreen=1',
+     'speaker-aw88261': 'speaker_probe=N looks; sound=N with adsp=1',
++    'speaker-tfa9873': 'speaker_probe=N looks; sound=N with adsp=1',
+     'haptic-aw86927': 'haptic=N',
++    'haptic-aw8624': 'haptic=N',
+     'imu-lsm6dso': 'sensors=1 looks; sensors=2 follows the orientation',
+     'imu-bmi160': 'sensors=1 looks; sensors=2 follows the orientation',
+     'torch-pm8350c': 'torch=1 looks; torch=3 is the light for Darwin',
+@@ -231,11 +236,11 @@ FEATURE_BOOTARGS = {
+ PART_DRIVERS = ('bluetooth', 'touch', 'speaker', 'haptic', 'imu', 'torch', 'camera', 'wifi', 'mic', 'modem')
+ # ... and of the board's own file
+ FEATURE_NEEDS_OF_BOARD = {'bluetooth-wcn-uart': 'bluetooth', 'gpu-a660': 'gpu', 'adsp': 'adsp', 'buttons-pmic': 'buttons', 'torch-pm8350c': 'torch',
+-                          'haptic-aw86927': 'haptic', 'speaker-aw88261': 'speaker', 'mic-wcd938x': 'mic', 'touch-goodix': 'touch',
++                          'haptic-aw86927': 'haptic', 'haptic-aw8624': 'haptic', 'speaker-aw88261': 'speaker', 'speaker-tfa9873': 'speaker', 'mic-wcd938x': 'mic', 'touch-goodix': 'touch',
+                           'touch-ft3658u': 'touch', 'touch-ft5x06': 'touch_i2c', 'camera-sm7325': 'camera', 'imu-lsm6dso': 'imu',
+                           'imu-bmi160': 'imu', 'bluetooth-wcn6750': 'bt_wcn6750'}
+ # ... and what a controller's driver uses of [touch] beyond what every one needs
+-TOUCH_NEEDS = {'touch-goodix': ('analog_enable', 'vendor_pins', 'coordinates'), 'touch-ft3658u': ('analog_supply',)}
++TOUCH_NEEDS = {'touch-goodix': ('coordinates',), 'touch-ft3658u': ('analog_supply',)}
+ # the touch controllers' drivers, each a feature: a board has one controller (board/drivers.c starts one)
+ TOUCH_CHIPS = ('touch-goodix', 'touch-ft3658u', 'touch-ft5x06')
+ # what a chip of the FT5x06 family can say (board/ft5x06_report.h): so many fingers, coordinates of 12 bits; and the
+@@ -343,6 +348,8 @@ def feature_needs(feature, board, soc):
+     touch = board.get('touch')
+     if isinstance(touch, dict) and any(key not in touch for key in TOUCH_NEEDS.get(feature, ())):
+         needs.append(' and '.join(key for key in TOUCH_NEEDS[feature] if key not in touch) + ' in [touch] of the board file')
++    if feature == 'touch-goodix' and isinstance(touch, dict) and 'analog_enable' not in touch and 'analog_supply' not in touch:
++        needs.append('analog_enable or analog_supply in [touch] of the board file')
+     wired = board.get('touch_i2c')
+     if feature == 'touch-ft5x06' and isinstance(wired, dict) and ('io_supply' in wired or 'analog_supply' in wired) and \
+             'rpmh' not in soc:
+@@ -1159,11 +1166,14 @@ def table_text(socs, boards):
+             ]
+         amps = board.get('speaker')
+         if amps:
++            rsts = amps.get('resets', [-1, -1])
++            swp = amps.get('switch_pin', -1)
+             out.append(f'\t\t.speaker = {{ .sda = {amps["sda"]}, .scl = {amps["scl"]}, '
+                        f'.address = {{ {amps["addresses"][0]:#04x}, {amps["addresses"][1]:#04x} }}, '
+                        f'.interrupt = {{ {amps["interrupts"][0]}, {amps["interrupts"][1]} }},\n\t\t\t'
+                        f'.sound_pin = {{ {", ".join(str(pin) for pin in amps["sound_pins"])} }}, '
+-                       f'.sound_function = {amps["sound_function"]}, .tdm = {amps.get("tdm", 0)} }},')
++                       f'.sound_function = {amps["sound_function"]}, .tdm = {amps.get("tdm", 0)}, '
++                       f'.reset = {{ {rsts[0]}, {rsts[1]} }}, .switch_pin = {swp} }},')
+         torch = board.get('torch')
+         if torch:
+             out.append(f'\t\t.torch = {{ .flash = {torch["flash"]:#05x}, .temp_alarm = {torch["alarm"]:#05x} }},')
+diff --git a/userland/userland/src/inject_sb.c b/userland/userland/src/inject_sb.c
+index 9e1207f..d3ae619 100644
+--- a/userland/userland/src/inject_sb.c
++++ b/userland/userland/src/inject_sb.c
+@@ -1890,6 +1890,26 @@ sb_clip_hold_install(void)
+ 	method_setImplementation(m, (IMP)sb_add_modifier);
+ }
+ 
++static uint32_t last_panel_hz = 90;
++
++static void
++sync_limit_frame_rate(void)
++{
++	Boolean exists = false;
++	Boolean limited;
++	uint32_t want;
++
++	CFPreferencesAppSynchronize(CFSTR("com.apple.Accessibility"));
++	limited = CFPreferencesGetAppBooleanValue(CFSTR("LimitFrameRate"), CFSTR("com.apple.Accessibility"), &exists);
++	want = (exists && limited) ? 60 : 90;
++	if (want != last_panel_hz) {
++		last_panel_hz = want;
++		if (sysctlbyname("hw.display.hz", NULL, NULL, &want, sizeof(want)) == 0) {
++			say("hakios: refresh: LimitFrameRate=%d -> hw.display.hz=%u\n", (int)(exists && limited), want);
++		}
++	}
++}
++
+ __attribute__((constructor))
+ static void
+ hakios_springboard_init(void)
+@@ -2063,6 +2083,17 @@ hakios_springboard_init(void)
+ 	notify_register_dispatch("com.hakios.open", &token, dispatch_get_main_queue(), ^(__unused int t) {
+ 		open_requested();
+ 	});
++	notify_register_dispatch("com.apple.accessibility.limit.frame.rate.status", &token, dispatch_get_main_queue(), ^(__unused int t) {
++		sync_limit_frame_rate();
++	});
++	{
++		dispatch_source_t hz_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
++		if (hz_timer != NULL) {
++			dispatch_source_set_timer(hz_timer, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), 2 * NSEC_PER_SEC, NSEC_PER_SEC / 2);
++			dispatch_source_set_event_handler(hz_timer, ^{ sync_limit_frame_rate(); });
++			dispatch_resume(hz_timer);
++		}
++	}
+ 	/*
+ 	 * Belt-and-suspenders unlock. The user can always swipe up to open the home screen -- that
+ 	 * works fine when the touch driver is doing its job. But if touch is still probing, has
+diff --git a/workbench/backlight_test.c b/workbench/backlight_test.c
+index 4256452..77c19b3 100644
+--- a/workbench/backlight_test.c
++++ b/workbench/backlight_test.c
+@@ -161,6 +161,11 @@ test_dcs(void)
+ 	n = bl_dcs_brightness_words(300, 1, false, 1, w, &length);
+ 	CHECK(w[0] == 0x8055ff51u, "clamped, channel 1 %08x", w[0]);
+ 	CHECK(bl_dcs_brightness_words(1, 3, false, 0, w, &length) == 0, "three bytes are not a thing");
++	/* generic short write with 1 parameter: lisa k9d 60/90 Hz timing switch */
++	n = bl_dcs_short1_words(0x2f, 0x01, 0, w, &length);
++	CHECK(n == 2 && length == 4 && w[0] == 0x8015012fu && w[1] == 0, "k9d-36 90Hz %08x", w[0]);
++	n = bl_dcs_short1_words(0x6c, 0x00, 0, w, &length);
++	CHECK(n == 2 && length == 4 && w[0] == 0x8015006cu && w[1] == 0, "k9d-42 60Hz %08x", w[0]);
+ }
+ 
+ int
